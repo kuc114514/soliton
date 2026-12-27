@@ -1,0 +1,330 @@
+以下为 **疾风中转（GaleRelay / `gale-relay`）** 的完整开源仓库门面与泛化设计方案。未修改仓库文件，供你直接落地。
+
+---
+
+## 1. 定位一句话 + Slogan 候选
+
+**定位一句话（用于 GitHub Description & README 首段）：**
+> 面向自建 VPS 与链式代理的低延迟网络加速套件：Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，一套脚本同时覆盖中转落地、链式出口与直连节点。
+
+**Slogan 候选（三选一，推荐 A）：**
+- **A（推荐，克制硬核）**：`砍掉多余握手，把延迟还给每一跳。`
+- **B（偏场景泛化）**：`不止中转：让直连、链式与住宅出口一起提速。`
+- **C（偏极客口号）**：`内核调优 × 连接复用 × 真实 RTT 优选，零换线压低首包延迟。`
+
+---
+
+## 2. 场景矩阵（诚实标注边界，绝不吹牛）
+
+| 场景 | 是否成立 | 生效组件 | 核心收益与真实边界 |
+|---|---|---|---|
+| **机场中转 → 自有 VPS 落地** | ✅ 强成立 | 内核 + h2mux + 204 探针 | **最完整收益**。消除中转到 VPS 段每请求重复握手，并用 204 探针测「经中转到 VPS」真实 RTT 避开绕路节点。 |
+| **链式代理 / 住宅 IP / 家宽出口** | ✅ 强成立 | 内核 + h2mux + 204 探针 | 跳数多、基础 RTT 高，建连开销占比最大；复用长连接 + 空闲不降窗后 TTFB 降幅最显著（自测 2.08–2.33s → 1.47–1.55s）。 |
+| **多台自建 VPS 中转**（入口机 → 落地机） | ✅ 强成立 | 内核 + h2mux + 204 探针 | 逻辑与机场中转同构，入口换为自有 VPS；多入口时 204 探针同样可做真实 RTT 自动优选。 |
+| **直连自建 VPS 节点**（无中转） | ✅ 成立（部分生效） | 内核 + h2mux | 减少跨海 TCP 握手与空闲慢启动，改善网页首屏、API/AI 对话响应。**204 探针无需开启**；若线路本身严重丢包/QoS，TCP 复用仍有队头阻塞，不能替代抗丢包 UDP 协议。 |
+| **纯 VPS 内核网络调优**（保留原代理/反代） | ✅ 成立 | 仅内核调优 | 不装 sing-box，单跑 sysctl 模板（BBR/fq/`slow_start_after_idle=0`/`notsent_lowat`/TFO/MTU 探测），适合已有节点无痛叠 Buff。 |
+| **网游加速 / 实时语音**（UDP 敏感） | ❌ 不推荐（别吹） | 无 | 当前 `h2mux` 为 `only-tcp: true`，不优化 UDP；高丢包下 TCP 复用反而可能引入队头阻塞。 |
+| **单线程大文件跑分 / 扩带宽** | ⚠️ 收益有限（别吹） | 仅内核 BBR | 核心压低的是 **TTFB 与并发短连接响应**，不能突破物理线路带宽上限。 |
+
+---
+
+## 3. README 结构与视觉设计（可直接落地）
+
+### 3.1 仓库目录建议
+```text
+gale-relay/
+├── README.md
+├── LICENSE
+├── .gitignore
+├── server/
+│   ├── install.sh        # 支持 --mode relay|direct|kernel-only 及 --dry-run
+│   ├── uninstall.sh      # 一键回滚
+│   └── probe204.py       # 建议改用 ThreadingHTTPServer 防并发测速排队
+└── client/
+    ├── flclash-override.js      # 支持 MODE = "relay" | "direct"
+    └── clash-verge-override.js  # 支持 MODE = "relay" | "direct"
+```
+
+### 3.2 `README.md` 完整落地模板
+
+可直接替换现有 README.md：
+
+```markdown
+<div align="center">
+
+# 疾风中转 GaleRelay
+
+**砍掉多余握手，把延迟还给每一跳。**
+
+面向自建 VPS 与链式代理的轻量级低延迟加速套件：Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针。  
+不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![OS: Debian/Ubuntu](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu-orange.svg)](#快速开始)
+[![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20h2mux-purple.svg)](#核心原理)
+[![Clients: FlClash / Clash Verge](https://img.shields.io/badge/Clients-FlClash%20%7C%20Clash%20Verge-brightgreen.svg)](#2-客户端配置)
+
+[适用场景](#适用场景) · [核心原理](#核心原理) · [架构拓扑](#架构拓扑) · [实测数据](#自测数据对比) · [快速开始](#快速开始) · [路线图](#路线图) · [FAQ](#faq)
+
+</div>
+
+---
+
+## 适用场景
+
+| 场景 | 推荐模式 | 生效特性 | 预期收益 |
+|---|---|---|---|
+| **机场中转 → 自有 VPS 落地** | `relay` | 内核 + h2mux + 204 探针 | 消除中转段重复握手，自动优选到 VPS 真实最快的入口 |
+| **链式代理 / 住宅 IP / 家宽出口** | `relay` | 内核 + h2mux + 204 探针 | 高延迟多跳链路 TTFB 降幅最明显 |
+| **多台自建 VPS 中转** | `relay` | 内核 + h2mux + 204 探针 | 入口机到落地机保持长连接复用，多入口可自动测速优选 |
+| **直连自建 VPS 节点** | `direct` | 内核 + h2mux | 降低网页首屏、API/AI 对话等短连接首包延迟（无需 204 探针） |
+| **已有节点仅做系统调优** | `kernel-only` | 仅内核 sysctl | 不安装 sing-box，零侵入叠加 BBR/fq/抗慢启动/低缓冲膨胀 |
+| **网游 UDP / 单线程带宽跑分** | 不适用 | — | 本方案聚焦 TCP TTFB 与短连接响应，不加速 UDP，不突破物理带宽 |
+
+---
+
+## 核心原理
+
+1. **连接复用（SS2022 + h2mux）**：客户端/中转节点与 VPS 之间维持少量持久 TCP 通道，所有并发请求复用同一批连接，避免每次短连接重复跨海握手。
+2. **Linux 内核调优**：启用 `BBR + fq`、关闭空闲后重置拥塞窗口（`tcp_slow_start_after_idle=0`）、压低发送缓冲膨胀（`tcp_notsent_lowat=16384`）、开启 `TCP Fast Open` 与 `MTU 探测`。
+3. **真实 RTT 优选前置（中转模式）**：在 VPS 运行极简 `HTTP 204` 探针，让客户端 `url-test` 测量「经中转节点 → VPS」的真实端到端 RTT，替代传统「仅测到机场入口」的失真测速。
+
+---
+
+## 架构拓扑
+
+```mermaid
+flowchart LR
+    subgraph Client["客户端 (FlClash / Clash Verge)"]
+        U["应用请求"]
+        SW{"运行模式"}
+        UT["url-test 真实 RTT 优选"]
+    end
+
+    subgraph Transit["前置中转 (可选 / relay 模式)"]
+        T1["中转节点 A / 自有入口"]
+        T2["中转节点 B"]
+    end
+
+    subgraph VPS["自有 VPS (GaleRelay + 内核调优)"]
+        SB["sing-box\nSS2022 + h2mux\n:9080 直出 / :9081+ 回环"]
+        P204["probe204\n:18080/generate_204"]
+        LOOP["原有本地出口\n127.0.0.1:8081+ (如住宅出口)"]
+    end
+
+    WEB(("目标网站 / API"))
+
+    U --> SW
+    SW -- "relay 模式 (dialer-proxy)" --> T1
+    SW -. "按真实 RTT 优选" .-> UT
+    UT -. "探测 /generate_204" .-> T1
+    T1 -- "h2mux 长连接复用" --> SB
+    T1 -. "204 探针" .-> P204
+    SW -- "direct 模式 (直连 h2mux)" --> SB
+    SB -- ":9080 直出" --> WEB
+    SB -- ":9081+ 回环" --> LOOP --> WEB
+```
+
+---
+
+## 自测数据对比
+
+同一链路、同一出口、同一测试目标下的 **TTFB（首字节时间）** 对比：
+
+| 链路类型 | 优化前（原版） | 优化后（GaleRelay） | 降幅参考 |
+|---|---|---|---|
+| **VPS 落地节点**（经中转） | `0.39 – 0.42 s` | `≈ 0.21 s` | 约 `-48%` |
+| **住宅出口**（经 VPS 回环转发） | `2.08 – 2.33 s` | `1.47 – 1.55 s` | 约 `-30% ~ -33%` |
+
+> **说明**：以上数据为作者个人网络环境下的自测结果，仅作参考。实际收益受本地运营商、中转线路质量、跨海丢包率与目标站点影响，请以自身环境实测为准。
+
+---
+
+## 快速开始
+
+### 1. VPS 端部署（Debian / Ubuntu，需 root）
+
+```bash
+git clone https://github.com/kuc114514/windrush.git && cd windrush
+
+# 场景 A：中转 + 多出口回环模式（默认，含 204 探针）
+sudo bash server/install.sh --mode relay
+
+# 场景 B：直连单节点模式（仅开 1 个直出入口，不启 204 探针）
+sudo bash server/install.sh --mode direct
+
+# 场景 C：仅做 Linux 内核网络调优（不安装 sing-box 与探针）
+sudo bash server/install.sh --mode kernel-only
+
+# 先预览生成配置，不改动系统
+bash server/install.sh --mode relay --dry-run
+```
+
+> 安装完成后，凭据保存在 `/etc/gale-relay/credentials.txt`（权限 `600`），**请勿外发或提交到仓库**。
+
+<details>
+<summary>查看全部可选参数与环境变量</summary>
+
+| 参数 / 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `--mode` / `GALE_MODE` | `relay` | 运行模式：`relay`（中转+回环）/ `direct`（直连单入口）/ `kernel-only`（仅内核调优） |
+| `--port` / `GALE_BASE_PORT` | `9080` | 加速入口起始端口 |
+| `--count` / `GALE_COUNT` | `relay:8` / `direct:1` | 加速入口数量（首端口直出，其余回环转发） |
+| `--target-base` / `GALE_TARGET_BASE` | `8080` | 回环转发的本地原出口起始端口（如 `9081→8081`） |
+| `--target-method` / `GALE_TARGET_METHOD` | `aes-256-gcm` | 本地原出口加密方式 |
+| `--target-password` / `GALE_TARGET_PASSWORD` | — | 本地原出口密码（仅 `relay` 且 `count > 1` 需要） |
+| `--probe-port` / `GALE_PROBE_PORT` | `18080` | 204 探针监听端口（设为 `0` 可关闭） |
+| `--dry-run` | 关闭 | 仅在 `./out/` 生成配置样本，不修改系统 |
+
+</details>
+
+### 2. 客户端配置
+
+1. 打开 `client/flclash-override.js`（或 `client/clash-verge-override.js`）。
+2. 修改顶部配置区：
+   - `MODE`: `"relay"`（走前置中转优选）或 `"direct"`（直连 VPS）。
+   - `VPS`: 替换为你的 VPS IP 或域名（占位符 `__VPS_IP__`）。
+   - `NODES`: 填入 VPS 生成的端口与密码（占位符 `__PASSWORD_9080__` 等）。
+3. 将脚本粘贴到 **FlClash → 配置 → 覆写脚本**（Clash Verge 需先开启链式代理 `dialer-proxy` 支持）。
+4. `relay` 模式下，前置中转组选择 **「⚡ 前置自动优选(到VPS)」**，业务节点选择 **「⚡ 疾风落地」**。
+
+---
+
+## 回滚与卸载
+
+- **客户端**：切回原节点或移除覆写脚本即可，原有订阅节点全程未被破坏。
+- **VPS 端**：一键清理服务与 sysctl 调优并恢复默认：
+  ```bash
+  sudo bash server/uninstall.sh
+  ```
+
+---
+
+## 路线图
+
+- [x] **v1.0**：内核调优 + sing-box SS2022/h2mux + 204 探针 + FlClash / Clash Verge 覆写模板
+- [ ] **v1.1**：安装器泛化（`relay` / `direct` / `kernel-only` 三模式）、客户端 `MODE` 开关、自动生成可直接粘贴的客户端配置片段
+- [ ] **v1.2**：内置 TTFB 对比测速脚本（`scripts/bench.sh`）、204 探针可选鉴权路径防扫描、SOCKS5/HTTP 本地回环出站支持
+- [ ] **v2.0**：弱网直连增强（可选 Hysteria2 / TUIC 入口模板）、Mihomo / Surge / Shadowrocket 配置片段生成
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>1. h2mux 首次连接偶发超时正常吗？</strong></summary>
+正常。h2mux 冷启动建立首批复用通道时偶发一次超时，通道建立并保活后即恢复稳定。
+</details>
+
+<details>
+<summary><strong>2. 直连 VPS 需要开放 18080 探针端口吗？</strong></summary>
+不需要。<code>--mode direct</code> 默认不启动 204 探针服务，只需放行你的加速入口端口（默认 <code>9080/tcp</code>）。
+</details>
+
+<details>
+<summary><strong>3. 为什么不用 UDP 加速游戏？</strong></summary>
+本方案面向 TCP 首包延迟与高并发短连接（网页、API、AI 对话），<code>h2mux</code> 配置了 <code>only-tcp: true</code>，避免把 UDP 塞进 TCP 复用引起额外抖动。
+</details>
+
+<details>
+<summary><strong>4. 为什么我的测速收益和 README 不一样？</strong></summary>
+收益高度依赖你的本地网络到中转/VPS 之间的 RTT 与丢包率。如果原链路本身延迟极低（如 &lt; 30ms），减少一次握手的绝对值自然较小；链路越长、跳数越多，收益越明显。
+</details>
+
+---
+
+## 免责声明与许可
+
+- 请严格遵守所在地区法律法规及服务器/网络服务商的使用条款。
+- 本项目基于 [MIT License](LICENSE) 开源。
+```
+
+---
+
+## 4. 功能扩展路线图分期
+
+| 阶段 | 版本 | 核心交付 | 价值 |
+|---|---|---|---|
+| **当前落地** | **v1.0（门面+泛化）** | 仓库更名 `gale-relay`、新版 README、`install.sh` 支持 `relay`/`direct`/`kernel-only`、客户端 JS 支持 `MODE` 开关、`probe204.py` 改多线程 | 从「个人中转脚本」升级为「通用低延迟套件」 |
+| **体验打磨** | **v1.1（零手工配置）** | 安装结束自动输出可直接复制的 `flclash` / `clash-verge` 片段（或写到 `/etc/gale-relay/client-snippet.js`，权限 600）；增加 `scripts/bench.sh` 一键测优化前后 TTFB | 把「自己改占位符」的门槛降到最低，且让用户能自证收益 |
+| **安全与适配** | **v1.2（生产加固）** | 204 探针支持随机路径（如 `/gale-<token>/204`）防止公网特征扫描；回环出站除 SS 外支持 `socks5`/`http`（适配更多住宅代理软件） | 降低暴露面，兼容更多本地出口形态 |
+| **协议扩展** | **v2.0（弱网直连）** | 直连模式可选 Hysteria2 / TUIC 入口模板；补充 Mihomo YAML、Surge、Shadowrocket 片段生成 | 补齐高丢包直连场景的短板 |
+
+---
+
+## 5. 脚本泛化设计（可直接按此改写）
+
+### 5.1 服务端命名与参数统一（`server/install.sh` & `server/uninstall.sh`）
+- **路径与服务名统一迁移**（尚未推 GitHub，建议一次性切干净）：
+  - 配置目录：`/etc/latency-accel` → `/etc/gale-relay`
+  - sysctl 文件：`/etc/sysctl.d/99-latency-accel.conf` → `/etc/sysctl.d/99-gale-relay.conf`
+  - systemd 服务：`gale-relay.service`、`gale-relay-probe.service`
+  - 备份目录：`/root/backup-gale-relay-<timestamp>`
+- **CLI 参数 + 环境变量双支持**（CLI 优先于环境变量，均用 `GALE_*` 前缀）：
+  - `--mode relay|direct|kernel-only`（环境变量 `GALE_MODE`，默认 `relay`）
+  - `--port <N>`（`GALE_BASE_PORT`，默认 `9080`）
+  - `--count <N>`（`GALE_COUNT`，默认：`relay` 模式 `8`，`direct` 模式 `1`）
+  - `--target-base <N>`（`GALE_TARGET_BASE`，默认 `8080`）
+  - `--target-method <M>`（`GALE_TARGET_METHOD`，默认 `aes-256-gcm`）
+  - `--target-password <P>`（`GALE_TARGET_PASSWORD`）
+  - `--probe-port <N>`（`GALE_PROBE_PORT`，默认：`relay` 模式 `18080`，`direct` 模式 `0` 即关闭）
+  - `--dry-run`（仅在 `./out/` 生成对应模式的文件，不触碰系统）
+  - `--help` / `-h`（打印用法）
+- **三模式行为差异**：
+  1. `kernel-only`：仅备份 sysctl + 写入 `99-gale-relay.conf` + `sysctl --system`，**跳过** sing-box 安装、配置生成与 204 探针。
+  2. `direct`：内核调优 + sing-box（默认仅 1 个直出 inbound `gale-9080` → `direct` outbound，**不生成**无用的 `loop-*` 出站与 `CHANGE_ME_TARGET_PASSWORD`）+ 默认**不启** `gale-relay-probe.service`（除非用户显式传 `--probe-port > 0`）。
+  3. `relay`：内核调优 + sing-box（首端口直出，其余 `count-1` 个回环转发到 `127.0.0.1:target_base+i`）+ 启动 `gale-relay-probe.service`。
+- **一个小修补（`server/probe204.py`）**：
+  - 将 `HTTPServer` 改为标准库的 `ThreadingHTTPServer`，避免 `url-test` 并发测几十个中转节点时单线程排队造成假性高延迟。
+
+### 5.2 客户端脚本泛化（`client/flclash-override.js` & `client/clash-verge-override.js`）
+在文件顶部集中抽离配置对象，用户只改头部 10 行即可切换模式：
+
+```js
+// ===== 疾风中转 GaleRelay 配置区（仅修改此处） =====
+var MODE = "relay"; // "relay" = 经前置中转自动优选 | "direct" = 直连 VPS
+var VPS = "__VPS_IP__";
+var PROBE_PORT = 18080; // 仅 relay 模式使用
+var NODES = [
+  { name: "⚡ 疾风落地", port: 9080, password: "__PASSWORD_9080__" },
+  // relay 模式下如有回环出口，取消注释并填入密码：
+  // { name: "⚡ 疾风出口2", port: 9081, password: "__PASSWORD_9081__" },
+];
+// ===================================================
+```
+
+- 当 `MODE === "relay"`：
+  - 给每个加速节点附加 `"dialer-proxy": "✈️ 前置中转"`；
+  - 注入 `⚡ 前置自动优选(到VPS)`（`url-test` 指向 `http://${VPS}:${PROBE_PORT}/generate_204`）和 `✈️ 前置中转` 两个代理组；
+  - 把加速节点置顶插入首个策略组。
+- 当 `MODE === "direct"`：
+  - **不添加** `dialer-proxy`；
+  - **不注入** `✈️ 前置中转` 和 `⚡ 前置自动优选(到VPS)` 两个代理组；
+  - 同样开启 `unified-delay` / `tcp-concurrent` / `keep-alive-*` 并把加速节点置顶插入首个策略组。
+- **注意兼容**：`flclash-override.js` 保持 ES5 兼容写法（`var` / `for`），`clash-verge-override.js` 保持 `function main(config, profileName)` 声明式写法。
+
+---
+
+## 6. 验收标准与回滚
+
+### 6.1 验收标准（逐条跑证据）
+1. **命名与脱敏检查**：
+   - 仓库内全量 `grep` 不存在真实 IP、真实密码、`latency-accel` 旧命名残留（除非在迁移说明中显式提及）。
+   - `README.md` 标题为 `疾风中转 GaleRelay`，仓库名引用为 `gale-relay`，所有自测数据均明确标注「自测」。
+2. **脚本语法与三模式 `--dry-run` 验证**：
+   - `bash -n server/install.sh server/uninstall.sh` 退出码 `0`。
+   - `python3 -m py_compile server/probe204.py` 退出码 `0`。
+   - `bash server/install.sh --mode relay --dry-run`：生成 `out/sing-box.json`（含 `direct` + `loop-*`）、`out/credentials.txt`、`out/99-gale-relay.conf`，且 `sing-box.json` 为合法 JSON（`python3 -m json.tool out/sing-box.json >/dev/null`）。
+   - `bash server/install.sh --mode direct --dry-run`：生成的 `out/sing-box.json` 仅有 1 个 `direct` 出站，**不含** `loop-*` 与 `CHANGE_ME_TARGET_PASSWORD`。
+   - `bash server/install.sh --mode kernel-only --dry-run`：仅生成 `out/99-gale-relay.conf`，不生成 `sing-box.json`。
+3. **客户端脚本双模式验证**：
+   - 用 `node` 对 `flclash-override.js` 和 `clash-verge-override.js` 分别在 `MODE="relay"` 和 `MODE="direct"` 下传入 mock `config` 执行：
+     - `relay` 模式：输出节点带 `dialer-proxy`，存在 `✈️ 前置中转` 与 `⚡ 前置自动优选(到VPS)` 组；
+     - `direct` 模式：输出节点**不带** `dialer-proxy`，**不存在**前置中转组。
+4. **文档渲染检查**：
+   - Mermaid 语法无非法括号/标签，徽章与锚点链接与章节标题一一对应，不推送 GitHub（`git status` / `git remote -v` 确认无推送）。
+
+### 6.2 回滚方案
+- **仓库改动回滚**：落地前先在本地打一个基线 commit（或新建分支），如不满意直接 `git reset --hard <基线commit>` 恢复。
+- **VPS 运行态回滚**：执行 `sudo bash server/uninstall.sh`（同时清理 `gale-relay` 与 `gale-relay-probe` 服务、`99-gale-relay.conf` 并重载 sysctl；如之前部署过旧版 `latency-accel`，uninstall 可顺带兼容检测清理或提示）。
+- **客户端回滚**：切回原节点或移除覆写脚本，原订阅配置零侵入。

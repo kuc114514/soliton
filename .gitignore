@@ -1,0 +1,4 @@
+out/
+credentials.txt
+__pycache__/
+*.pyc

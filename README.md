@@ -1,0 +1,177 @@
+<div align="center">
+
+# 风驰 WindRush
+
+**砍掉多余握手，把延迟还给每一跳。**
+
+面向自建 VPS 与链式代理的轻量级低延迟加速套件：Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针。
+不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-v1.0.0-brightgreen.svg)](CHANGELOG.md)
+[![OS: Debian/Ubuntu](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu-orange.svg)](#快速开始)
+[![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20h2mux-purple.svg)](#核心原理)
+[![Clients: FlClash / Clash Verge](https://img.shields.io/badge/Clients-FlClash%20%7C%20Clash%20Verge-brightgreen.svg)](#2-客户端接入复制粘贴)
+
+[适用场景](#适用场景) · [核心原理](#核心原理) · [架构拓扑](#架构拓扑) · [实测数据](#自测数据对比) · [快速开始](#快速开始) · [接入向导](docs/QUICKSTART.md) · [版本与升级](docs/VERSIONING.md) · [路线图](#路线图) · [FAQ](#faq)
+
+</div>
+
+---
+
+## 适用场景
+
+不止中转。凡是「链路长、跳数多、短连接多」的 TCP 场景都能吃到收益：
+
+| 场景 | 推荐模式 | 生效特性 | 预期收益 |
+|---|---|---|---|
+| **机场中转 → 自有 VPS 落地** | `relay` | 内核 + h2mux + 204 探针 | 消除中转段重复握手，自动优选到 VPS 真实最快的入口 |
+| **链式代理 / 住宅 IP / 家宽出口** | `relay` | 内核 + h2mux + 204 探针 | 高延迟多跳链路 TTFB 降幅最明显 |
+| **多台自建 VPS 中转**（入口机 → 落地机） | `relay` | 内核 + h2mux + 204 探针 | 入口到落地保持长连接复用，多入口自动测速优选 |
+| **直连自建 VPS 节点**（无中转） | `direct` | 内核 + h2mux | 降低网页首屏、API/AI 对话等短连接首包延迟（无需探针） |
+| **已有节点仅做系统调优** | `kernel-only` | 仅内核 sysctl | 不装 sing-box，零侵入叠加 BBR/fq/抗慢启动/低缓冲膨胀 |
+| 网游 UDP / 单线程带宽跑分 | 不适用 | — | 本方案聚焦 TCP TTFB 与短连接响应，不加速 UDP，不突破物理带宽 |
+
+## 核心原理
+
+三招叠加，全部针对「等待」下手：
+
+1. **连接复用（SS2022 + h2mux）**：客户端/中转与 VPS 之间维持少量持久 TCP 通道，所有请求复用同一批连接。以前每个请求跨海握手两三次，每次一个来回；现在握手只做一次。
+2. **Linux 内核调优**：`BBR + fq`、空闲后不重置拥塞窗口（`tcp_slow_start_after_idle=0`）、压低发送缓冲膨胀（`tcp_notsent_lowat=16384`）、`TCP Fast Open`、`MTU 探测`、大缓冲。数据发得果断，不排队。
+3. **真实 RTT 优选前置（relay 模式）**：VPS 上跑极简 `HTTP 204` 探针，客户端 `url-test` 测的是「经中转节点 → VPS」的真实端到端延迟，替代传统「只测到机场入口」的失真测速，自动避开绕路节点。
+
+## 架构拓扑
+
+```mermaid
+flowchart LR
+    subgraph Client["客户端 (FlClash / Clash Verge)"]
+        U["应用请求"]
+        SW{"运行模式"}
+        UT["url-test 真实 RTT 优选"]
+    end
+    subgraph Transit["前置中转 (可选 / relay 模式)"]
+        T1["中转节点 A / 自有入口"]
+        T2["中转节点 B"]
+    end
+    subgraph VPS["自有 VPS (WindRush + 内核调优)"]
+        SB["sing-box SS2022 + h2mux<br/>:9080 直出 / :9081+ 回环"]
+        P204["probe204 :18080/generate_204"]
+        LOOP["原有本地出口 127.0.0.1:8081+<br/>(如住宅出口)"]
+    end
+    WEB(("目标网站 / API"))
+    U --> SW
+    SW -- "relay (dialer-proxy)" --> T1
+    SW -. "按真实 RTT 优选" .-> UT
+    UT -. "探测 /generate_204" .-> T1
+    T1 -- "h2mux 长连接复用" --> SB
+    T1 -. "204 探针" .-> P204
+    SW -- "direct (直连 h2mux)" --> SB
+    SB -- ":9080 直出" --> WEB
+    SB -- ":9081+ 回环" --> LOOP --> WEB
+```
+
+## 自测数据对比
+
+同一链路、同一出口、同一目标，TTFB（首字节时间）：
+
+| 链路类型 | 优化前 | 优化后（WindRush） | 降幅参考 |
+|---|---|---|---|
+| **VPS 落地**（经中转） | `0.39 – 0.42 s` | `≈ 0.21 s` | 约 `-48%` |
+| **住宅出口**（经 VPS 回环） | `2.08 – 2.33 s` | `1.47 – 1.55 s` | 约 `-30% ~ -33%` |
+
+> 作者个人网络环境自测，仅作参考。收益受运营商、中转线路、丢包率与目标站点影响，链路越长跳数越多越明显，请以自身实测为准。
+
+## 快速开始
+
+### 1. 服务端一条命令（Debian/Ubuntu，root）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
+```
+
+交互向导会问你模式（中转/直连/仅内核）、端口、入口数量，其余全自动：备份 → 内核调优 → 装 sing-box → 生成密码 → 起服务 → **生成填好 IP 和密码的客户端覆写脚本**。
+
+非交互（脚本化部署）：
+
+```bash
+git clone https://github.com/kuc114514/windrush.git && cd windrush
+sudo bash server/install.sh --mode relay          # 中转+多出口回环（默认，含204探针）
+sudo bash server/install.sh --mode direct         # 直连单节点（不启探针）
+sudo bash server/install.sh --mode kernel-only    # 仅内核调优
+bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不改系统
+```
+
+<details>
+<summary>全部参数 / 环境变量</summary>
+
+| 参数 / 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `--mode` / `WINDRUSH_MODE` | `relay` | `relay` 中转+回环 / `direct` 直连单入口 / `kernel-only` 仅内核 |
+| `--port` / `WINDRUSH_BASE_PORT` | `9080` | 加速入口起始端口 |
+| `--count` / `WINDRUSH_COUNT` | relay:8 / direct:1 | 入口数量（首端口直出，其余回环转发） |
+| `--target-base` / `WINDRUSH_TARGET_BASE` | `8080` | 回环原出口起始端口（9081→8081 …） |
+| `--target-method` / `WINDRUSH_TARGET_METHOD` | `aes-256-gcm` | 原出口加密方式 |
+| `--target-password` / `WINDRUSH_TARGET_PASSWORD` | — | 原出口密码（relay 且 count>1 需要） |
+| `--probe-port` / `WINDRUSH_PROBE_PORT` | relay:18080 / direct:0 | 204 探针端口，0 关闭 |
+| `--public-ip` / `WINDRUSH_PUBLIC_IP` | 自动探测 | 写进客户端脚本的 VPS 地址 |
+| `--interactive` | — | 交互向导 |
+| `--dry-run` | — | 只在 `./out/` 生成样本，不改系统 |
+
+</details>
+
+安装产物在 `/etc/windrush/`：`credentials.txt`（凭据，600，**勿外发**）、`client/flclash-override.js` 与 `client/clash-verge-override.js`（已填好，可直接导入）。
+
+### 2. 客户端接入（复制粘贴）
+
+1. 把服务端生成的 `client/flclash-override.js` 内容复制到 **FlClash → 配置 → 覆写脚本**（Clash Verge 用对应文件，需开启链式代理支持）。
+2. relay 模式：前置组选「⚡ 前置自动优选(到VPS)」，节点选「⚡ 风驰落地」。
+3. direct 模式：直接选「⚡ 风驰落地」。
+
+手动改模板也可以：`client/` 下模板顶部配置区改 `MODE` / `VPS` / `NODES` 三处即可。详细图文见 [接入向导](docs/QUICKSTART.md)。
+
+## 升级与回滚
+
+```bash
+sudo bash server/upgrade.sh     # 保留配置与密码平滑升级（先备份）
+sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 sysctl
+```
+
+客户端回滚：切回原节点或移除覆写脚本，原订阅全程未动。版本规则见 [版本与升级](docs/VERSIONING.md)，变更记录见 [CHANGELOG](CHANGELOG.md)。
+
+## 路线图
+
+- [x] **v1.0.0** 内核调优 + SS2022/h2mux + 204 探针 + 三模式 + 一键接入 + 客户端脚本自动生成
+- [ ] **v1.1** TTFB 对比测速脚本 `scripts/bench.sh`、探针随机路径防扫描、SOCKS5/HTTP 回环出站
+- [ ] **v1.2** 自动优选增强（多入口健康检查）、监控面板（连接数/RTT 曲线）
+- [ ] **v2.0** 弱网直连增强（可选 Hysteria2/TUIC 入口）、Mihomo/Surge/Shadowrocket 片段生成
+
+## FAQ
+
+<details>
+<summary><strong>h2mux 首次连接偶发超时正常吗？</strong></summary>
+正常。冷启动建立首批复用通道时偶发一次，通道保活后稳定。
+</details>
+
+<details>
+<summary><strong>直连模式要开探针端口吗？</strong></summary>
+不需要。direct 默认不启探针，只放行加速入口端口（默认 9080/tcp）。
+</details>
+
+<details>
+<summary><strong>能加速游戏吗？</strong></summary>
+不能。本方案面向 TCP 首包延迟与短连接（网页/API/AI 对话），h2mux 只走 TCP，避免 UDP 塞进复用引起抖动。游戏请用 UDP 协议方案。
+</details>
+
+<details>
+<summary><strong>为什么我的收益和 README 不一样？</strong></summary>
+收益取决于链路 RTT 与丢包。原链路延迟极低（&lt;30ms）时省一次握手的绝对值自然小；链路越长、跳数越多越明显。
+</details>
+
+<details>
+<summary><strong>会不会影响我原来的节点？</strong></summary>
+不会。WindRush 是独立端口独立服务，原节点全程不动，客户端切回即回滚。
+</details>
+
+## 免责声明与许可
+
+请遵守所在地区法律法规及服务器/网络服务商条款。本项目基于 [MIT License](LICENSE) 开源。
