@@ -2,7 +2,7 @@
 
 ## 版本规则
 
-语义化版本 `v主.次.修`（如 v1.0.0），根目录 `VERSION` 文件为当前版本唯一真相源。
+语义化版本 `v主.次.修`（当前 v1.1.0），根目录 `VERSION` 文件为当前版本唯一真相源。
 
 - **主版本**：不兼容变更（配置格式、端口/路径迁移），升级前看 CHANGELOG 迁移说明
 - **次版本**：向后兼容新功能（新模式、新客户端模板）
@@ -11,9 +11,9 @@
 ## 发布流程（维护者）
 
 1. 更新 `VERSION` 与 `CHANGELOG.md`（新版本条目置顶，写清新增/变更/修复/迁移）
-2. 提交并打 tag：`git tag v1.0.0 && git push origin main --tags`
+2. 提交并打 tag：`git tag vX.Y.Z && git push origin main --tags`
 3. GitHub Releases 按 tag 自动生成（`.github/workflows/release.yml`），发布说明取 CHANGELOG 对应段落
-4. 发布前检查：脱敏扫描（无真实 IP/密码/订阅）、三模式 `--dry-run`、客户端双模式 mock 验证
+4. 发布前检查：脱敏扫描（无真实 IP/密码/订阅）、`tests/test-matrix.sh` 多环境矩阵全绿、三模式 `--dry-run`、全客户端生成验证
 
 ## 升级（用户）
 
@@ -29,8 +29,10 @@ cd windrush && sudo bash server/upgrade.sh
 
 | 项 | 支持 |
 |---|---|
-| 服务端 OS | Debian 11+ / Ubuntu 20.04+（systemd） |
-| 内核 | 4.9+（BBR）；推荐 5.x+ |
-| 核心 | sing-box（安装脚本自动装最新稳定版） |
-| 客户端 | FlClash、Clash Verge（mihomo 内核，需 dialer-proxy 支持） |
+| 服务端 OS | Debian/Ubuntu/CentOS/RHEL/Rocky/Alma/Alpine/Arch；OpenVZ/LXC/容器自动降级 |
+| Init / 权限 | systemd / OpenRC / systemd --user / ctl 守护；root 最佳，非 root 用户态可装 |
+| 内核 | 4.9+ BBR；老内核自动降级 cubic/fq_codel；无 sysctl 权限仅应用层加速 |
+| 网络 | IPv4/IPv6 双栈、IPv6-only、NAT 端口映射（`--public-host/--public-port`） |
+| 核心 | sing-box（安装脚本按架构/发行版自动装，amd64/arm64/armv7，Alpine musl） |
+| 客户端 | FlClash/Clash Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX(标注)/URI/订阅/二维码，一次全生成 |
 | 协议 | SS2022 + h2mux（TCP）；不加速 UDP |
