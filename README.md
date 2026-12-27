@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v2.0.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.1-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -19,7 +19,12 @@
 
 ---
 
-> **v2.0.0 已发布**：提速定版——协议层已近天花板，本版只做真实提速项：Hy2 brutal 带宽标定 + UDP 端口跳跃、SRS 规则集国内直连分流 + fakeip DNS 冷启动、高丢包关客户端 mux。Trojan/TUIC/ACME/多用户明确不做（理由见路线图）。全部新开关默认关/保持 v1.3 行为，向后兼容。详见 [CHANGELOG](CHANGELOG.md)。
+> **v2.0.1 已发布（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 50。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
+
+| 默认状态 | 内容 |
+|---|---|
+| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、204 探针固定路径、前置 url-test 容差 50 |
+| **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口 |
 
 ## 适用场景
 
@@ -58,14 +63,14 @@ flowchart LR
     end
     subgraph VPS["自有 VPS (WindRush + 内核调优)"]
         SB["sing-box SS2022 + h2mux<br/>:9080 直出 / :9081+ 回环"]
-        P204["probe204 :18080 随机路径 /p/xxxx"]
+        P204["probe204 :18080/generate_204 固定路径"]
         LOOP["原有本地出口 127.0.0.1:8081+<br/>(如住宅出口)"]
     end
     WEB(("目标网站 / API"))
     U --> SW
     SW -- "relay (dialer-proxy)" --> T1
     SW -. "按真实 RTT 优选" .-> UT
-    UT -. "探测随机路径 204" .-> T1
+    UT -. "探测固定路径 204" .-> T1
     T1 -- "h2mux 长连接复用" --> SB
     T1 -. "204 探针" .-> P204
     SW -- "direct (直连 h2mux)" --> SB
@@ -245,7 +250,7 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 ## 路线图
 
 - [x] **v1.0.0** 内核调优 + SS2022/h2mux + 204 探针 + 三模式 + 一键接入 + 客户端脚本自动生成
-- [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针随机路径+双栈、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
+- [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针双栈（随机路径已于 v2.0.1 取消）、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
 - [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
 - [x] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出、status UDP/Reality 检查
 - [x] **v2.0.0** 提速定版：Hy2 brutal 带宽标定 + UDP 端口跳跃（REDIRECT 脚本可回滚）、SRS 规则集分流 + fakeip DNS、高丢包关客户端 mux；全部默认保持 v1.3 行为

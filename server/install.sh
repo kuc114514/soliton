@@ -55,7 +55,7 @@ Usage: bash server/install.sh [--mode relay|direct|kernel-only] [options]
   --target-user U        loopback socks/http username
   --target-password P    loopback password (relay count>1)
   --probe-port N         204 probe port (relay default 18080, 0=off)
-  --probe-path PATH      probe path (fresh install: random /p/xxxx; upgrade keeps old)
+  --probe-path PATH      probe path (default fixed /generate_204; upgrade keeps old)
   --public-host HOST     address written into client configs (auto-detect v4/v6)
   --public-ip IP         alias of --public-host (v1 compat)
   --public-port N        NAT mapped public base port (client configs use this)
@@ -214,14 +214,14 @@ if [ "$INTERACTIVE" = "1" ]; then
   fi
 fi
 
-# probe path: keep old on upgrade (v1 clients), random on fresh relay install
+# probe path: keep old on upgrade (v1 clients); fresh install fixed /generate_204
+# (v2.0.1: random path removed - it added an unverified variable to transit selection)
 OLD_CONFIG="$WR_CONF_DIR/config.env"
 if [ -z "$PROBE_PATH" ] && [ -f "$OLD_CONFIG" ]; then
   PROBE_PATH="$(sed -n 's/^probe_path=//p' "$OLD_CONFIG" | head -n1)"
 fi
 if [ -z "$PROBE_PATH" ]; then
   if [ "$KEEP" = "1" ]; then PROBE_PATH="/generate_204"
-  elif [ "$PROBE_PORT" != "0" ]; then PROBE_PATH="/p/$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   else PROBE_PATH="/generate_204"; fi
 fi
 case "$PROBE_PATH" in /*) ;; *) PROBE_PATH="/$PROBE_PATH";; esac

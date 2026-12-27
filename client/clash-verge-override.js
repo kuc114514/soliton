@@ -25,7 +25,7 @@ function main(config, profileName) {
   if (MODE === "relay") {
     var transitNames = original.map(function (p) { return p.name; });
     var groups = [
-      { name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 25, proxies: transitNames },
+      { name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 50, proxies: transitNames },
       { name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }
     ];
     config["proxy-groups"] = config["proxy-groups"].filter(function (g) {

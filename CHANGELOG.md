@@ -3,6 +3,19 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## [2.0.1] - 2026-12-27
+
+实测纠偏与收口（agy 审查）。作者手机经机场中转实测：v2 实验新出口能用但慢于原加速层（VPS 本地同速）；部署实例未启用 SRS/fakeip/Hy2 标定/端口跳跃，宣传与实测不符，本版对齐。
+
+### 修复
+- 服务端 SS 入站 `multiplex` 与远程链式出站 mux 显式补齐 `padding: false`，与客户端 smux 对称，不再依赖内核默认值
+- 前置优选 `tolerance` 25 → 50（全部客户端生成器与模板），减少中转抖动下频繁切换、重建复用连接
+- 探针取消随机路径：全新安装固定 `18080/generate_204`（升级保留旧路径），消除选路未验证变量
+
+### 文档（诚实标注）
+- README 增加默认状态表：SRS/fakeip/Hy2 brutal/端口跳跃/Reality/Hy2 实验出口均为默认关闭、显式 opt-in；不宣称新协议在机场中转场景更快
+- 默认推荐拓扑收口为实测验证组合：加速层主力 + 原版兜底（final 脚本减法决策：删实验节点、探针锁定、容差 50）；实验实例已停用
+
 ## [2.0.0] - 2026-12-27
 
 提速定版（agy 提速评估结论：协议层已近天花板，只做真实提速项）。全部新开关默认保持 v1.3.0 行为（`--srs-routing off`、`--client-mux on`、Hy2 不标定不跳跃时生成配置与 v1.3 语义一致）；`nodes.json` schema 升至 `"2.0"`（新增 `client_mux`/`srs_routing` 与 Hy2 `up_mbps`/`down_mbps`/`port_hop` 字段），v1.1–v1.3 格式仍可被 `gen_clients.py` / `windrush check` / `windrush share` 直接读取；`windrush status/check --json` 的 `schema_version` 升至 `"2.0"`。

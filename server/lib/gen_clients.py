@@ -197,7 +197,7 @@ var EXTRA = {extra_js};
   if (MODE === "relay") {{
     var transitNames = original.map(function (p) {{ return p.name; }});
     var groups = [
-      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 25, proxies: transitNames }},
+      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 50, proxies: transitNames }},
       {{ name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }}
     ];
     config["proxy-groups"] = config["proxy-groups"].filter(function (g) {{
@@ -291,7 +291,7 @@ def render_mihomo_yaml(meta):
             "    type: url-test",
             f"    url: {json.dumps(probe_url(meta))}",
             "    interval: 180",
-            "    tolerance: 25",
+            "    tolerance: 50",
             "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
             '  - name: "✈️ 前置中转"',
             "    type: select",
@@ -435,7 +435,7 @@ def render_surge(meta):
         lines += [
             "",
             "[Proxy Group]",
-            f"⚡ 前置自动优选(到VPS) = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=25",
+            f"⚡ 前置自动优选(到VPS) = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=50",
             "✈️ 前置中转 = select, ⚡ 前置自动优选(到VPS)",
         ]
     return "\n".join(lines) + "\n"

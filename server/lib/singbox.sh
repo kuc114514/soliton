@@ -291,7 +291,7 @@ for i in range(count if "ss2022" in protocols else 0):
     inbounds.append({
         "type": "shadowsocks", "tag": f"windrush-{port}", "listen": "::",
         "listen_port": port, "method": "2022-blake3-aes-128-gcm",
-        "password": pw, "multiplex": {"enabled": True},
+        "password": pw, "multiplex": {"enabled": True, "padding": False},
     })
     pub = int(public_port) + i if public_port else port
     name = "⚡ 风驰落地" if i == 0 else f"⚡ 风驰出口{i + 1}"
@@ -568,7 +568,7 @@ else:
                   "server_port": r["port"], "method": r["method"], "password": r["password"]}
             if remote_mux:
                 ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_connections": 4, "min_streams": 4}
+                                   "max_connections": 4, "min_streams": 4, "padding": False}
         else:
             ob = {"type": "socks", "tag": r["tag"], "server": r["host"],
                   "server_port": r["port"], "version": "5"}

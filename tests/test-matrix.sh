@@ -45,7 +45,9 @@ for f in flclash-override.js clash-verge-override.js mihomo-proxies.yaml sing-bo
 done
 check "sing-box-client valid" python3 -m json.tool "$O/client/sing-box-client.json"
 check "sub decodes to uris" bash -c "base64 -d '$O/client/sub-base64.txt' | diff - '$O/client/uris.txt'"
-check "probe random path" grep_q "probe_path=/p/" "$O/config.env"
+check "probe fixed path" grep_q "probe_path=/generate_204" "$O/config.env"
+check "server mux padding false" grep_q '"padding": false' "$O/sing-box.json"
+check "client tolerance 50" grep_q "tolerance: 50" "$O/client/flclash-override.js"
 check "credentials 600" bash -c "[ \"\$(stat -c %a '$O/credentials.txt')\" = 600 ]"
 check "nodes.json 600" bash -c "[ \"\$(stat -c %a '$O/nodes.json')\" = 600 ]"
 if command -v node >/dev/null 2>&1; then
@@ -852,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 2.0.0" bash -c "./server/windrush --version | grep -q '2.0.0'"
+check "windrush --version is 2.0.1" bash -c "./server/windrush --version | grep -q '2.0.1'"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

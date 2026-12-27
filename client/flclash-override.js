@@ -38,7 +38,7 @@ const main = (config) => {
     var transitNames = [];
     for (i = 0; i < original.length; i++) transitNames.push(original[i].name);
     var groups = [
-      { name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 25, proxies: transitNames },
+      { name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 50, proxies: transitNames },
       { name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }
     ];
     var kept = [];
