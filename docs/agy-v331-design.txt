@@ -1,0 +1,246 @@
+决策如下，Muse 可直接按此落地：
+
+---
+
+### 1) 主题成立否、发 v3.3.1 否
+
+- **结论：主题完全成立，直接发 `v3.3.1`（patch 版）。**
+- **依据**：
+  1. 属于**核心承诺失效 + 配置报错 + 性能回退 + 文档失真**的真实治本修复，不是凑版本：
+     - 嵌套分组失效直接导致 `GEOIP,CN` 绕代理、广告走住宅 IP，违背 v3.3.0 核心卖点；
+     - 1 HK + 2 JP 丢掉 HK 是高频真实订阅的明显逻辑 bug；
+     - `relay` + 多节点 Mihomo YAML 重名组属于内核报错级缺陷；
+     - `tfo: true` 残留、`tolerance` 不一致、README/QUICKSTART 漂移属于 v3.3.0 遗留债。
+  2. 4 项同属「**两分组映射治本与 v3.3.0 收口**」，不改服务端端口/密码/协议，回归面可控；现阶段没有比“焊死已发布核心链路”更高收益的单点。
+
+---
+
+### 2) 嵌套分组递归判定规则 + ES5 伪代码
+
+#### 判定原则（防误判 + 防泄漏）
+1. **拓扑优先，绝不按“数组里包含 DIRECT”判直连**（否则 `漏网之鱼: [代理组, DIRECT]` 会全部泄漏）。
+2. **明确四态语义**：
+   - **内建终态**：`DIRECT` → `'DIRECT'`；`REJECT` / `REJECT-DROP` → 统一归 `'REJECT'`（兼容全客户端）；`PASS` → `'PASS'`（原样保留）。
+   - **非内建且不在 `groupByName` 中的名字**：在 Clash/Mihomo 语义下就是**代理节点名（或 provider 节点引用）**，直接判 `'PROXY'`，**绝不顺延看后一项**（防止机场节点已过滤时 `美区: [已下线节点, DIRECT]` 顺延误判成 `DIRECT`）。
+   - **子组类型区分**：
+     - `select` / `fallback`：按 `proxies` 顺序递归解析，**仅跳过自引用（`child === groupName`）和纯空子组（无 `proxies` 且无 `use`）**；第一个返回非 `'EMPTY'` 的结果即为本组结果。
+     - `url-test` / `load-balance`：有 `use` 直接判 `'PROXY'`；否则必须**所有非空项全为同一内建动作**（全 `DIRECT` 或全 `REJECT`）才判该动作，只要含任意节点/代理子组即判 `'PROXY'`。
+   - **环 / 超深度（`MAX_DEPTH = 8`）**：按 **Fail-Safe 防泄漏原则**统一回退 `'PROXY'`（映射 `MAIN_GROUP`），宁可多走一次代理，绝不误放直连或断网。
+3. **是否用名称关键词兜底？**
+   - **不用作覆盖**，也**绝不对 `DIRECT` 做关键词兜底**（防止「国外直连」「非中国大陆」「回国代理」等组名误命中导致 IP 泄漏/打不开）。
+   - 仅当某组完全是**空组/环**（解析结果为 `'EMPTY'`）且名称明确命中严格广告词（可选）才考虑兜底；更稳妥的做法是**完全不依赖组名关键词**，空组/环统一回退 `MAIN_GROUP`（彻底消除多机场多语言命名带来的误判风险）。
+   - *注*：对于任务单提到的 `国内直连 → [中转组, DIRECT]`：若 `中转组` 内部首项是 `DIRECT`（如国内直连子组），递归直接命中 `'DIRECT'`；若 `中转组` 本身是代理节点组，则原订阅默认就是走代理，判 `'PROXY'` 属于忠于拓扑而非 bug。
+
+#### 可直接落地的 ES5 代码（`gen_clients.py` / FlClash / Verge 共用核心）
+
+```javascript
+var MAIN_GROUP = '🚀 节点选择';
+var MAX_DEPTH = 8;
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function normBuiltin(name) {
+  var u = String(name).replace(/^\s+|\s+$/g, '').toUpperCase();
+  if (u === 'DIRECT') return 'DIRECT';
+  if (u === 'REJECT' || u === 'REJECT-DROP') return 'REJECT';
+  if (u === 'PASS') return 'PASS';
+  return null;
+}
+
+// 构建 groupByName 索引
+var origGroups = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+var groupByName = {};
+for (var i = 0; i < origGroups.length; i++) {
+  var g = origGroups[i];
+  if (g && g.name) {
+    groupByName[g.name] = g;
+  }
+}
+
+// 递归解析：返回 'DIRECT' | 'REJECT' | 'PASS' | 'PROXY' | 'EMPTY'
+var memo = {};
+
+function resolveTarget(name, depth, visiting) {
+  var builtin = normBuiltin(name);
+  if (builtin) return builtin;
+
+  // 不在 groupByName 中 => 视为真实节点/外部引用 => PROXY（绝不顺延）
+  if (!hasOwn(groupByName, name)) return 'PROXY';
+
+  if (hasOwn(memo, name)) return memo[name];
+
+  // 防环 & 防超深度：安全回退 PROXY，且不写入污染缓存
+  if (depth >= MAX_DEPTH || hasOwn(visiting, name)) {
+    return 'PROXY';
+  }
+
+  var grp = groupByName[name];
+  var list = Array.isArray(grp.proxies) ? grp.proxies : [];
+  var hasUse = Array.isArray(grp.use) && grp.use.length > 0;
+  var gType = String(grp.type || 'select').toLowerCase();
+
+  // 仅有 provider 无 proxies => 必为代理池
+  if (list.length === 0) {
+    var emptyRes = hasUse ? 'PROXY' : 'EMPTY';
+    memo[name] = emptyRes;
+    return emptyRes;
+  }
+
+  visiting[name] = true;
+  var res = 'EMPTY';
+  var hitCycleOrLimit = false;
+
+  if (gType === 'url-test' || gType === 'load-balance') {
+    if (hasUse) {
+      res = 'PROXY';
+    } else {
+      var unified = null;
+      for (var j = 0; j < list.length; j++) {
+        var item = list[j];
+        if (!item || item === name) continue;
+        if (hasOwn(visiting, item)) { hitCycleOrLimit = true; res = 'PROXY'; break; }
+        var sub = resolveTarget(item, depth + 1, visiting);
+        if (sub === 'EMPTY') continue;
+        if (sub === 'PROXY') { res = 'PROXY'; break; }
+        if (unified === null) {
+          unified = sub;
+        } else if (unified !== sub) {
+          res = 'PROXY';
+          break;
+        }
+      }
+      if (res === 'EMPTY' && unified !== null) res = unified;
+    }
+  } else {
+    // select / fallback：按首项递归，仅跳过自引用和纯空子组
+    for (var k = 0; k < list.length; k++) {
+      var target = list[k];
+      if (!target || target === name) continue;
+      if (hasOwn(visiting, target)) {
+        hitCycleOrLimit = true;
+        res = 'PROXY';
+        break;
+      }
+      var r = resolveTarget(target, depth + 1, visiting);
+      if (r === 'EMPTY') continue;
+      res = r;
+      break;
+    }
+    if (res === 'EMPTY' && hasUse) res = 'PROXY';
+  }
+
+  delete visiting[name];
+
+  if (!hitCycleOrLimit) {
+    memo[name] = res;
+  }
+  return res;
+}
+
+// 生成最终 groupMap（规则重写使用）
+var groupMap = {};
+for (var m = 0; m < origGroups.length; m++) {
+  var og = origGroups[m];
+  if (!og || !og.name) continue;
+  var kind = resolveTarget(og.name, 0, {});
+  if (kind === 'DIRECT' || kind === 'REJECT' || kind === 'PASS') {
+    groupMap[og.name] = kind;
+  } else {
+    // 'PROXY' 或 'EMPTY' 均安全映射为主组
+    groupMap[og.name] = MAIN_GROUP;
+  }
+}
+```
+
+> **落地注意**：
+> - `gen_clients.py` 内嵌的 JS 模板、`client/` 独立模板的 FlClash（`const main = function(config)`）与 Verge（`function main(config)`）三处必须使用**完全一致**的上述解析逻辑。
+> - 规则改写时注意 `rules` 里目标策略在倒数第 1 段，若存在 `no-resolve` / `src` 等末尾修饰符则目标策略在倒数第 2 段（保持现有 rule parser 逻辑，只替换其查 `groupMap` 的结果）。
+
+---
+
+### 3) 前置自动池修正规则
+
+**根因**：原逻辑 `hk >= 2 ? hk : near >= 2 ? near : all` 中 `near` 排除了 `hk`，导致 1 个 HK 时被丢弃。
+
+**修正规则（互斥分类 + 包含式升级）**：
+1. 对过滤掉信息节点后的有效前置节点 `all`，用互斥 `if / else if` 分类（避免“HK-JP中转”重复进池）：
+   - `hk`：匹配香港（现有 HK 正则）
+   - `nearOther`：`else if` 匹配亚太周边（台湾/日本/新加坡/韩国/澳门，现有周边正则）
+2. 组合近邻池：`asiaNear = hk.concat(nearOther)`（**HK 必定在 `asiaNear` 内且排在前部**）。
+3. 分级选取：
+   ```javascript
+   var asiaNear = hk.concat(nearOther);
+   var autoPool = hk.length >= 2
+     ? hk
+     : (asiaNear.length >= 2 ? asiaNear : all);
+   ```
+4. **效果验证**：
+   - `2+ HK` → 纯 `hk`（与 v3.3.0 兼容，双活低延迟）
+   - `1 HK + 2 JP + 1 US` → `[1 HK, 2 JP]`（**HK 保留**，3 节点容灾，过滤高延迟 US）
+   - `1 HK + 0 near + 3 US` → `all`（HK 保留 + US 容灾）
+   - `0 HK + 2 JP + 2 US` → `[2 JP]`（与 v3.3.0 兼容）
+   - 同步应用到：**FlClash 脚本、Verge 脚本、`gen_clients.py`（Python 侧若有同逻辑）**。
+
+---
+
+### 4) Mihomo YAML 两分组形态 & 参数统一
+
+#### 组结构矩阵（严格无重名、可见组 ≤ 2）
+
+| 场景 | 可见组 | 隐藏 `url-test` 组 (`hidden: true`) | `🚀 节点选择` 内容 | `🔗 前置中转` 内容 |
+|---|---|---|---|---|
+| **direct + 单节点** | `🚀 节点选择` (1) | 无 | `[风驰1]` | 无 |
+| **direct + 多节点** | `🚀 节点选择` (1) | `⚡ 自动`（测风驰节点，公网 204） | `[⚡ 自动, 风驰1, 风驰2, ...]` | 无 |
+| **relay + 单节点** | `🚀 节点选择`, `🔗 前置中转` (2) | `⚡ 自动`（测前置池，VPS `/generate_204`） | `[风驰1]` | `[⚡ 自动, 前置1, ...]` |
+| **relay + 多节点** | `🚀 节点选择`, `🔗 前置中转` (2) | `⚡ 自动`（测前置池，VPS `/generate_204`）<br>`⚡ 节点自动`（测风驰节点，公网 204） | `[⚡ 节点自动, 风驰1, 风驰2, ...]` | `[⚡ 自动, 前置1, ...]` |
+
+#### 关键约束
+1. **`relay` 下 `⚡ 自动` 归属不变**：始终归 `🔗 前置中转`，与 FlClash / Verge / README 保持 100% 心智一致；多风驰节点时新增的出口优选组命名 `⚡ 节点自动`（同样 `hidden: true`），可见组仍严格为 2 个。
+2. **链式指向**：`relay` 下每个风驰节点的 `dialer-proxy` 指向 `🔗 前置中转`（确保用户手动切换前置立即生效），不要直接指 `⚡ 自动`。
+3. **探针分离**：
+   - `⚡ 自动`（前置池）：测 VPS 固定探针 `/generate_204`（直测本机→前置→VPS 链路）。
+   - `⚡ 节点自动` / `direct` 下的 `⚡ 自动`（风驰出口池）：测公网 204（如 `https://www.gstatic.com/generate_204`）。
+4. **顺带清理一致性 bug**：
+   - `render_mihomo_yaml` **移除 `tfo: true`**（直接删字段，与治本版去 TFO 一致）。
+   - 统一 `tolerance: 40`：**Mihomo YAML、FlClash、Verge、sing-box（`urltest`）、Surge（`url-test`）**五处全为 `40`。
+5. **文档同步**（`README.md` + `QUICKSTART.md` + 全仓 grep 检查）：
+   - 默认表 `tolerance`：`50` → `40`；
+   - FlClash 步骤旧组名 `⚡ 前置自动优选(到VPS)` → 改为两分组说明（`🔗 前置中转` 默认 `⚡ 自动`）；
+   - 参数表与 `check` 示例中 `/p/xxxx` → 统一改为 `/generate_204`。
+
+---
+
+### 5) 验收标准与回滚
+
+#### 验收清单（Muse 落地后逐项实测并附输出）
+1. **ES5 语法与三处同步**：
+   - 检查 FlClash / Verge 脚本函数体内无 ES6+ 语法（无 `let`/`const`/箭头函数/模板字符串/`Set`/`Map`/`.includes`）；
+   - 确认 `gen_clients.py` 输出与 `client/` 模板核心逻辑一致。
+2. **嵌套分组单测（Node.js 驱动 `main(mockConfig)`）**：
+   - `广告拦截 -> [🚫拦截组] -> [REJECT]` ⇒ `ads` 规则映射 `REJECT`；
+   - `国内直连 -> [🎯直连子组, 节点选择]`（`🎯直连子组 -> [DIRECT]`）⇒ `GEOIP,CN` 映射 `DIRECT`；
+   - `隐私 -> [A] -> [B] -> [REJECT-DROP, DIRECT]` ⇒ 映射 `REJECT`；
+   - `漏网之鱼 -> [代理子组, DIRECT]` ⇒ 映射 `🚀 节点选择`（**不误判 DIRECT**）；
+   - `国外直连 -> [香港01, DIRECT]` ⇒ 映射 `🚀 节点选择`（不被名字误导）；
+   - `美区 -> [已下线节点名, DIRECT]` ⇒ 映射 `🚀 节点选择`（不顺延误判）；
+   - 互环 `A <-> B` & 10 层超深度嵌套 ⇒ 无报错/不死循环，安全回退 `🚀 节点选择`；
+   - 原单层订阅回归测试 ⇒ 与 v3.3.0 输出完全一致。
+3. **前置池单测**：
+   - `1 HK + 2 JP + 1 US` ⇒ `⚡ 自动` 含 `[HK, JP1, JP2]`；
+   - `2 HK + 2 JP + 1 US` ⇒ `[HK1, HK2]`；
+   - `1 HK + 0 near + 3 US` ⇒ 全部 4 节点；
+   - `HK-JP` 双标签节点 ⇒ 池内无重复。
+4. **Mihomo YAML & 全客户端生成测试**：
+   - `direct×1`、`direct×2`、`relay×1`、`relay×2` 全部 `yaml.safe_load` 通过；
+   - `proxy-groups` 名称集合无重名（`len(names) == len(set(names))`）；
+   - 无 `tfo: true`；全客户端 `tolerance` 均为 `40`；
+   - 若环境装有 `mihomo`，执行 `mihomo -t -f <yaml>` 内核校验通过。
+5. **文档零漂移 grep 验收**：
+   - 除历史 CHANGELOG 外，全仓无残留 `前置自动优选`、`/p/xxxx`、`tolerance.*50`。
+6. **版本与边界**：版本号升至 `v3.3.1`，不改服务端配置，不自动发博客/Threads。
+
+#### 回滚方案
+- 本次改动 100% 位于客户端模板、生成器与文档，**零服务端状态/协议变更**。
+- 提交保持清晰（建议代码修复与文档同步在同一次 PR/连续 commit 内打 tag `v3.3.1`）；若发布后发现极端机场订阅回归，直接 `git revert` 回退至 `v3.3.0` 即可，用户侧覆盖旧脚本即刻恢复，无迁移成本。

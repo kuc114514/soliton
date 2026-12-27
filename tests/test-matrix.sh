@@ -275,7 +275,7 @@ assert ut and ut[0]["tag"] == "windrush-auto" and len(ut[0]["outbounds"]) == 3
 PY
 O="$TMP/r6"
 run_case "r6 single node direct" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 1
-check "single node: no url-test group" not_grep_q "🚀 节点选择" "$O/client/mihomo-proxies.yaml"
+check "single node: main group only, no url-test" bash -c "grep -q '🚀 节点选择' '$O/client/mihomo-proxies.yaml' && ! grep -q 'url-test' '$O/client/mihomo-proxies.yaml'"
 
 echo "== v1.2 windrush status/check =="
 P=$((21000 + $$ % 8000))
@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.3.0" bash -c "./server/windrush --version | grep -q '3.3.0'"
+check "windrush --version is 3.3.1" bash -c "./server/windrush --version | grep -q '3.3.1'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1194,7 +1194,44 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.3.0" bash -c "[ \"\$(cat VERSION)\" = 3.3.0 ]"
+check "VERSION is 3.3.1" bash -c "[ \"\$(cat VERSION)\" = 3.3.1 ]"
+echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
+check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
+check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
+check "no tfo in gen_clients" not_grep_q "tfo" server/lib/gen_clients.py
+check "no tolerance 50 in gen_clients" bash -c "! grep -Eq 'tolerance.: 50|tolerance=50' server/lib/gen_clients.py"
+pycheck "mihomo 4 quadrants no dup groups" <<'PYEOF'
+import sys
+sys.path.insert(0, "server/lib")
+import gen_clients as g
+for mode in ("direct", "relay"):
+    for n in (1, 2):
+        m = {"version": "3.3.1", "mode": mode, "host": "203.0.113.10",
+             "probe_port": 18080 if mode == "relay" else 0, "probe_path": "/generate_204",
+             "udp": True, "client_mux": True, "srs_routing": False,
+             "chain": {"enabled": False, "remotes": []}, "endpoints": [], "protocols": {},
+             "nodes": [{"name": "node%d" % i, "port": 9080 + i, "password": "x",
+                        "method": "2022-blake3-aes-128-gcm"} for i in range(n)]}
+        y = g.render_mihomo_yaml(g.normalize(m))
+        names = [l.split('"')[1] for l in y.splitlines()
+                 if l.startswith('  - name: "') and ("选择" in l or "中转" in l or "自动" in l)]
+        assert len(names) == len(set(names)), (mode, n, names)
+        assert "tfo" not in y
+PYEOF
+if command -v node >/dev/null 2>&1; then
+  check "nested group mapping node test" node -e '
+const fs=require("fs"),assert=require("assert");
+for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
+  const fn=(function(){return eval(fs.readFileSync(f,"utf8").replace("__VPS_IP__","203.0.113.10").replace("__PASSWORD_9080__","x")+";main");})();
+  const out=fn({proxies:[{name:"香港 01",type:"ss",server:"a",port:1},{name:"日本 01",type:"ss",server:"b",port:2},{name:"日本 02",type:"ss",server:"c",port:3},{name:"美国 01",type:"ss",server:"d",port:4}],
+    "proxy-groups":[{name:"广告拦截",type:"select",proxies:["拦截组"]},{name:"拦截组",type:"select",proxies:["REJECT"]},
+      {name:"国内直连",type:"select",proxies:["直连组"]},{name:"直连组",type:"select",proxies:["DIRECT"]},
+      {name:"漏网之鱼",type:"select",proxies:["代理组","DIRECT"]},{name:"代理组",type:"select",proxies:["香港 01"]}],
+    rules:["DOMAIN,ads.example,广告拦截","GEOIP,CN,国内直连,no-resolve","MATCH,漏网之鱼"]});
+  assert.deepStrictEqual(out.rules,["DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
+  assert.deepStrictEqual(out["proxy-groups"].find(g=>g.name==="⚡ 自动").proxies,["香港 01","日本 01","日本 02"]);
+}'
+fi
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

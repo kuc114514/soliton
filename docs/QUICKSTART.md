@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于风驰 WindRush v2.0.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + Hy2 调优/SRS 分流 + `windrush` 体检/扫码 CLI。
+> 适用于风驰 WindRush v3.3.1：直连优先全覆盖 + 两分组通用多机场脚本（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 
@@ -51,8 +51,8 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 
 ## 第四步：选节点，测速
 
-- relay 模式：前置组选「⚡ 前置自动优选(到VPS)」，业务节点选「⚡ 风驰落地」（或回环出口节点）。
-- direct 模式：直接选「⚡ 风驰落地」。
+- relay 模式：只看两个组——🚀 节点选择选风驰节点（或回环出口），🔗 前置中转默认 ⚡ 自动（按到 VPS 真实延迟优选前置），想固定前置就在 🔗 前置中转里手动选。
+- direct 模式：在 🚀 节点选择里直接选风驰节点。
 - 打开网页/API 对话感受首包速度，或在客户端里对节点测延迟，与原节点对比。
 - 量化对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`。
 

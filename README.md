@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本覆盖所有用户：**直连加速（优先）/ 中转提速 / 指定IP·住宅出口 / 软路由 / 纯内核调优**，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.3.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.3.1-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -23,15 +23,15 @@
 
 ![架构](docs/assets/architecture.svg)
 
-> **v3.3.0 两分组通用脚本版已发布**：只留 🚀 节点选择 + 🔗 前置中转（⚡自动）两个可见组，通用多机场自动识别，治本参数保留。详见 [CHANGELOG](CHANGELOG.md)。
+> **v3.3.1 两分组映射治本版已发布**：嵌套分组递归判定（广告组→REJECT、国内组→DIRECT 不再被嵌套引用骗过）、前置自动池不再排除单个香港、Mihomo YAML 不再生成重名组；仍只留 🚀 节点选择 + 🔗 前置中转（⚡自动）两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
 
 > **v3.0.0 全覆盖版**：优先级 **直连加速 > 中转提速 > 指定IP/住宅出口**。启动先只读探测 VPS 已有节点/协议/端口/面板（xray/sing-box/ss/vless/reality/hy2/trojan、3x-ui 等，凭据字段绝不读取输出），空白机一键直连新建，已有现代节点只加内核底座不重复造轮子，已有传统节点并行新端口升级、原配置零修改，软路由不启公网服务端。`--detect-only` 只体检，`--mode auto`（默认）场景自适应，`--mode egress --egress-mode split|global` 住宅分流/全局。v2 实验出口仍默认关。详见 [CHANGELOG](CHANGELOG.md)。
 
-> **v2.0.1 实测纠偏（v3 继承）**：（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 50。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
+> **v2.0.1 实测纠偏（v3 继承）**：（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 40。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
 
 | 默认状态 | 内容 |
 |---|---|
-| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、204 探针固定路径、前置 url-test 容差 50 |
+| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、204 探针固定路径、前置 url-test 容差 40 |
 | **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口 |
 
 ## 适用场景
@@ -142,7 +142,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--public-ip` / `WINDRUSH_PUBLIC_IP` | 自动探测 | 写进客户端脚本的 VPS 地址 |
 | `--interactive` | — | 交互向导 |
 | `--target-proto` / `WINDRUSH_TARGET_PROTO` | `ss` | 回环出口协议 `ss`/`socks`/`http`（住宅 SOCKS5 出口选 socks） |
-| `--probe-path` / `WINDRUSH_PROBE_PATH` | 随机 `/p/xxxx` | 探针路径防扫描（升级保留旧路径不破坏旧客户端） |
+| `--probe-path` / `WINDRUSH_PROBE_PATH` | 固定 `/generate_204` | 探针路径（升级保留旧路径不破坏旧客户端） |
 | `--public-host` / `--public-port` | 自动探测 | NAT 映射时客户端写入的对外地址/端口 |
 | `--no-udp` | — | UDP 不通/QoS 网络：客户端写 `udp: false` |
 | `--clients` | `all` | 只生成指定客户端配置 |
@@ -182,7 +182,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说；Trojan 兼容入口已明确不做 |
 | 通用订阅 | `sub-base64.txt` | 视客户端 | 节点列表 |
 
-FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，relay 模式前置组选「⚡ 前置自动优选(到VPS)」，节点选「⚡ 风驰落地」；direct 直接选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
+FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，只看两个组：🚀 节点选择选风驰节点（relay 默认经 🔗 前置中转的 ⚡ 自动优选到 VPS 最快的前置，也可在 🔗 前置中转里手动指定前置）；direct 直接在 🚀 节点选择里选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
 
 测速对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`（直连 vs 代理 TTFB 中位数）。
 
@@ -210,7 +210,7 @@ sudo bash server/install.sh --mode relay --count 3 \
 windrush status            # 八项体检：环境/服务/监听(TCP+UDP)/204探针/内核/出站/协议/权限
 windrush status --json     # 机器可读；退出码 0 健康 / 2 降级 / 1 不健康 / 64 参数错
 windrush check             # 多入口并发探活（默认读 nodes.json 的 endpoints）
-windrush check --endpoint tcp://<IP>:9080 --endpoint http://<IP>:18080/p/xxxx
+windrush check --endpoint tcp://<IP>:9080 --endpoint http://<IP>:18080/generate_204
 windrush share             # 一次性订阅：打印 URL + 二维码，拉取一次即焚
 windrush share --format uri --ttl 180
 windrush share --local-only --port 18080   # 最安全：本地 ssh -L 18080:127.0.0.1:18080 user@server 后导入
@@ -284,8 +284,10 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v2.0.0** 提速定版：Hy2 brutal 带宽标定 + UDP 端口跳跃（REDIRECT 脚本可回滚）、SRS 规则集分流 + fakeip DNS、高丢包关客户端 mux；全部默认保持 v1.3 行为
 - [x] **v3.0.0** 全覆盖版：直连>中转>指定IP、只读探测已有节点/面板（零凭据）、场景决策无损并行、`--detect-only`/`--mode auto|egress|router`
 - [x] **v3.1.0** 真实提速验证：`windrush bench` 冷/热 TTFB 前后对比+诚实负优化提示、探测扩展（v2ray-agent/宝塔/1Panel/WARP）、`--yes` 非交互+脱敏配置复用、脚本化 SVG 文档截图
+- [x] **v3.2.0** Top3 创造性提速：分层分流+住宅静态剥离、大小流隔离、双线热备竞速（[docs/TOP3.md](docs/TOP3.md)）
+- [x] **v3.2.1** 治本攻坚中转段：initcwnd/MSS/保活、h2mux 抗队头阻塞、通用多机场覆写
 - [x] **v3.3.0** 两分组通用脚本：节点选择+前置中转(自动)，多机场适配
-- [x] **v3.2.1** Top3 创造性提速：分层分流+住宅静态剥离、大小流隔离、双线热备竞速（[docs/TOP3.md](docs/TOP3.md)）
+- [x] **v3.3.1** 两分组映射治本：嵌套分组递归判定、前置池含单个香港、Mihomo 无重名组、tolerance 全客户端统一 40
 - **性能天花板**（agy 2026-12-27 评估）：直连出口已撞物理 RTT 天花板，调参只能再抠 <8%；住宅出口与晚高峰 P95 仍有真实空间。真实提速项与玄学清单见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
 

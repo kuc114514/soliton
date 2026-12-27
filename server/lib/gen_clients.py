@@ -192,9 +192,9 @@ var EXTRA = {extra_js};
     if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
     return p;
   }});
-  // 通用多机场：过滤信息节点、跨机场重名去重、香港>亚太>全部自动选池
+  // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var infoRe = /剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice/i;
-  var hkRe = /香港|港|HK|Hong\s?Kong|🇭🇰/i;
+  var hkRe = /香港|港|HK|Hong\\s?Kong|🇭🇰/i;
   var nearRe = /日本|东京|大阪|JP|Japan|Tokyo|Osaka|新加坡|狮城|SG|Singapore|台湾|台北|TW|Taiwan|Taipei|韩国|首尔|KR|Korea|Seoul|🇯🇵|🇸🇬|🇹🇼|🇰🇷/i;
   var seen = {{}}, transitNames = [], hkNames = [], nearNames = [];
   original.forEach(function (p) {{
@@ -204,7 +204,8 @@ var EXTRA = {extra_js};
     seen[nm] = 1; transitNames.push(nm);
     if (hkRe.test(nm)) hkNames.push(nm); else if (nearRe.test(nm)) nearNames.push(nm);
   }});
-  var poolNames = hkNames.length >= 2 ? hkNames : (nearNames.length >= 2 ? nearNames : transitNames);
+  var asiaNear = hkNames.concat(nearNames);
+  var poolNames = hkNames.length >= 2 ? hkNames : (asiaNear.length >= 2 ? asiaNear : transitNames);
   if (poolNames.length === 0) poolNames = ["DIRECT"];
   config.proxies = nodes.concat(EXTRA).concat(original);
   // 只留两个可见组：🚀 节点选择（全部节点）+ 🔗 前置中转（⚡自动/手动）
@@ -216,11 +217,64 @@ var EXTRA = {extra_js};
   // 订阅原分组移除：直连组->DIRECT、拦截组->REJECT、其余->主组，避免国内绕海外/广告走住宅
   var groupMap = {{}};
   var builtins = {{ "DIRECT": 1, "REJECT": 1, "REJECT-DROP": 1, "PASS": 1, "COMPATIBLE": 1 }};
+  // 嵌套分组递归判定本质（agy 设计 v3.3.1）：拓扑优先，不按组名猜、不因含 DIRECT 判直连；
+  // 非组名=真实节点判 PROXY 不顺延；环/超深 fail-safe 回主组，宁走代理不误放直连。
+  var groupByName = {{}}, memo = {{}};
+  config["proxy-groups"].forEach(function (og) {{ if (og && og.name) groupByName[og.name] = og; }});
+  function hasOwn(o, k) {{ return Object.prototype.hasOwnProperty.call(o, k); }}
+  function normBuiltin(nm) {{
+    var u = String(nm).toUpperCase().split(" ").join("");
+    if (u === "DIRECT") return "DIRECT";
+    if (u === "REJECT" || u === "REJECT-DROP") return "REJECT";
+    if (u === "PASS") return "PASS";
+    return null;
+  }}
+  function resolveTarget(nm, depth, visiting) {{
+    var b = normBuiltin(nm);
+    if (b) return b;
+    if (!hasOwn(groupByName, nm)) return "PROXY";
+    if (hasOwn(memo, nm)) return memo[nm];
+    if (depth >= 8 || hasOwn(visiting, nm)) return "PROXY";
+    var grp = groupByName[nm];
+    var list = Array.isArray(grp.proxies) ? grp.proxies : [];
+    var hasUse = Array.isArray(grp.use) && grp.use.length > 0;
+    var gType = String(grp.type || "select").toLowerCase();
+    if (list.length === 0) {{ var er = hasUse ? "PROXY" : "EMPTY"; memo[nm] = er; return er; }}
+    visiting[nm] = 1;
+    var res = "EMPTY", hitCycle = false, j, sub, unified = null;
+    if (gType === "url-test" || gType === "load-balance") {{
+      if (hasUse) res = "PROXY";
+      else {{
+        for (j = 0; j < list.length; j++) {{
+          if (!list[j] || list[j] === nm) continue;
+          if (hasOwn(visiting, list[j])) {{ hitCycle = true; res = "PROXY"; break; }}
+          sub = resolveTarget(list[j], depth + 1, visiting);
+          if (sub === "EMPTY") continue;
+          if (sub === "PROXY") {{ res = "PROXY"; break; }}
+          if (unified === null) unified = sub;
+          else if (unified !== sub) {{ res = "PROXY"; break; }}
+        }}
+        if (res === "EMPTY" && unified !== null) res = unified;
+      }}
+    }} else {{
+      for (j = 0; j < list.length; j++) {{
+        if (!list[j] || list[j] === nm) continue;
+        if (hasOwn(visiting, list[j])) {{ hitCycle = true; res = "PROXY"; break; }}
+        sub = resolveTarget(list[j], depth + 1, visiting);
+        if (sub === "EMPTY") continue;
+        res = sub; break;
+      }}
+      if (res === "EMPTY" && hasUse) res = "PROXY";
+    }}
+    delete visiting[nm];
+    if (!hitCycle) memo[nm] = res;
+    return res;
+  }}
   config["proxy-groups"].forEach(function (og) {{
-    var first = (og.proxies && og.proxies.length) ? og.proxies[0] : "";
-    if (first === "DIRECT") groupMap[og.name] = "DIRECT";
-    else if (first === "REJECT" || first === "REJECT-DROP") groupMap[og.name] = first;
-    else groupMap[og.name] = "🚀 节点选择";
+    if (!og || !og.name) return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动") return;
+    var kind = resolveTarget(og.name, 0, {{}});
+    groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   }});
   original.forEach(function (p) {{
     if (p["dialer-proxy"] && groupMap[p["dialer-proxy"]]) delete p["dialer-proxy"];
@@ -257,7 +311,6 @@ def render_mihomo_yaml(meta):
         lines.append(f"    cipher: {n['method']}")
         lines.append(f"    password: {json.dumps(n['password'])}")
         lines.append(f"    udp: {udp_s}")
-        lines.append("    tfo: true")
         if meta["client_mux"]:
             lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }")
         else:
@@ -304,34 +357,42 @@ def render_mihomo_yaml(meta):
         if h.get("port_hop"):
             lines.append(f'    ports: "{h["port_hop"]}"  # 端口跳跃，服务端需 REDIRECT 全段到 hy2 端口')
             lines.append("    hop-interval: 30")
-    groups = []
-    if len(all_names(meta)) > 1:
-        names = ", ".join(json.dumps(n, ensure_ascii=False) for n in all_names(meta))
+    # 两分组（agy 设计 v3.3.1）：可见组只有 🚀 节点选择 + 🔗 前置中转；
+    # ⚡ 自动恒为前置池（relay）或风驰出口池（direct），relay 多节点另加隐藏 ⚡ 节点自动，绝不重名。
+    names = ", ".join(json.dumps(n, ensure_ascii=False) for n in all_names(meta))
+    multi = len(all_names(meta)) > 1
+    relay = meta["mode"] == "relay"
+    auto_name = "⚡ 节点自动" if relay else "⚡ 自动"
+    main_proxies = f'["{auto_name}", {names}]' if multi else f"[{names}]"
+    groups = [
+        '  - name: "🚀 节点选择"',
+        "    type: select",
+        f"    proxies: {main_proxies}",
+    ]
+    if relay:
         groups += [
-            '  - name: "⚡ 自动"',
-            "    type: url-test",
-            f"    url: {json.dumps(probe_url(meta))}",
-            "    interval: 180",
-            "    tolerance: 40",
-            f"    proxies: [{names}]",
-            '  - name: "🚀 节点选择"',
-            "    type: select",
-            f'    proxies: ["⚡ 自动", {names}]',
-        ]
-    if meta["mode"] == "relay":
-        groups += [
-            '  - name: "⚡ 自动"',
-            "    type: url-test",
-            f"    url: {json.dumps(probe_url(meta))}",
-            "    interval: 180",
-            "    tolerance: 40",
-            "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
             '  - name: "🔗 前置中转"',
             "    type: select",
-            '    proxies: ["⚡ 自动"]',
+            '    proxies: ["⚡ 自动"]  # 手动选前置时把节点名加到 ⚡ 自动 后面',
+            '  - name: "⚡ 自动"',
+            "    type: url-test",
+            f"    url: {json.dumps(probe_url(meta))}",
+            "    interval: 180",
+            "    tolerance: 40",
+            "    hidden: true",
+            "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
         ]
-    if groups:
-        lines += ["proxy-groups:"] + groups
+    if multi:
+        groups += [
+            f'  - name: "{auto_name}"',
+            "    type: url-test",
+            '    url: "https://www.gstatic.com/generate_204"',
+            "    interval: 180",
+            "    tolerance: 40",
+            "    hidden: true",
+            f"    proxies: [{names}]",
+        ]
+    lines += ["proxy-groups:"] + groups
     if meta["srs_routing"]:
         final = "🚀 节点选择"
         lines += [
@@ -403,7 +464,7 @@ def render_singbox_client(meta):
             {"type": "selector", "tag": "windrush-select",
              "outbounds": ["windrush-auto"] + names, "default": "windrush-auto"},
             {"type": "urltest", "tag": "windrush-auto", "outbounds": names,
-             "url": probe_url(meta), "interval": "3m", "tolerance": 50},
+             "url": probe_url(meta), "interval": "3m", "tolerance": 40},
         ] + outbounds
     doc = {
         "_comment": f"WindRush v{meta['version']} sing-box/Nekoray/HomeProxy outbounds "
@@ -462,13 +523,13 @@ def render_surge(meta):
         extra = ", underlying-proxy=🔗 前置中转" if meta["mode"] == "relay" else ""
         lines.append(
             f"{n['name']} = ss, {meta['host']}, {n['port']}, encrypt-method={n['method']}, "
-            f"password={n['password']}, udp-relay={udp_s}, tfo=true{extra}"
+            f"password={n['password']}, udp-relay={udp_s}{extra}"
         )
     if meta["mode"] == "relay":
         lines += [
             "",
             "[Proxy Group]",
-            f"⚡ 自动 = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=50",
+            f"⚡ 自动 = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=40",
             "🔗 前置中转 = select, ⚡ 自动",
         ]
     return "\n".join(lines) + "\n"

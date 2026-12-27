@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WindRush 204 probe: dual-stack IPv4/IPv6 + configurable path to resist active probing.
 
-Usage: probe204.py [--port 18080] [--path /p/xxxx]   (legacy positional port still accepted)
+Usage: probe204.py [--port 18080] [--path /generate_204]   (legacy positional port still accepted)
 Only the configured path returns 204; everything else 404.
 """
 import argparse

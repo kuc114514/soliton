@@ -23,7 +23,7 @@ function main(config, profileName) {
     if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
     return p;
   });
-  // 通用多机场：过滤信息节点、跨机场重名去重、香港>亚太>全部自动选池
+  // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var infoRe = /剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice/i;
   var hkRe = /香港|港|HK|Hong\s?Kong|🇭🇰/i;
   var nearRe = /日本|东京|大阪|JP|Japan|Tokyo|Osaka|新加坡|狮城|SG|Singapore|台湾|台北|TW|Taiwan|Taipei|韩国|首尔|KR|Korea|Seoul|🇯🇵|🇸🇬|🇹🇼|🇰🇷/i;
@@ -35,7 +35,8 @@ function main(config, profileName) {
     seen[nm] = 1; transitNames.push(nm);
     if (hkRe.test(nm)) hkNames.push(nm); else if (nearRe.test(nm)) nearNames.push(nm);
   });
-  var poolNames = hkNames.length >= 2 ? hkNames : (nearNames.length >= 2 ? nearNames : transitNames);
+  var asiaNear = hkNames.concat(nearNames);
+  var poolNames = hkNames.length >= 2 ? hkNames : (asiaNear.length >= 2 ? asiaNear : transitNames);
   if (poolNames.length === 0) poolNames = ["DIRECT"];
   config.proxies = nodes.concat(original);
   // 只留两个可见组：🚀 节点选择（全部节点）+ 🔗 前置中转（⚡自动/手动）
@@ -47,11 +48,64 @@ function main(config, profileName) {
   // 订阅原分组移除：直连组->DIRECT、拦截组->REJECT、其余->主组，避免国内绕海外/广告走住宅
   var groupMap = {};
   var builtins = { "DIRECT": 1, "REJECT": 1, "REJECT-DROP": 1, "PASS": 1, "COMPATIBLE": 1 };
+  // 嵌套分组递归判定本质（agy 设计 v3.3.1）：拓扑优先，不按组名猜、不因含 DIRECT 判直连；
+  // 非组名=真实节点判 PROXY 不顺延；环/超深 fail-safe 回主组，宁走代理不误放直连。
+  var groupByName = {}, memo = {};
+  config["proxy-groups"].forEach(function (og) { if (og && og.name) groupByName[og.name] = og; });
+  function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function normBuiltin(nm) {
+    var u = String(nm).toUpperCase().split(" ").join("");
+    if (u === "DIRECT") return "DIRECT";
+    if (u === "REJECT" || u === "REJECT-DROP") return "REJECT";
+    if (u === "PASS") return "PASS";
+    return null;
+  }
+  function resolveTarget(nm, depth, visiting) {
+    var b = normBuiltin(nm);
+    if (b) return b;
+    if (!hasOwn(groupByName, nm)) return "PROXY";
+    if (hasOwn(memo, nm)) return memo[nm];
+    if (depth >= 8 || hasOwn(visiting, nm)) return "PROXY";
+    var grp = groupByName[nm];
+    var list = Array.isArray(grp.proxies) ? grp.proxies : [];
+    var hasUse = Array.isArray(grp.use) && grp.use.length > 0;
+    var gType = String(grp.type || "select").toLowerCase();
+    if (list.length === 0) { var er = hasUse ? "PROXY" : "EMPTY"; memo[nm] = er; return er; }
+    visiting[nm] = 1;
+    var res = "EMPTY", hitCycle = false, j, sub, unified = null;
+    if (gType === "url-test" || gType === "load-balance") {
+      if (hasUse) res = "PROXY";
+      else {
+        for (j = 0; j < list.length; j++) {
+          if (!list[j] || list[j] === nm) continue;
+          if (hasOwn(visiting, list[j])) { hitCycle = true; res = "PROXY"; break; }
+          sub = resolveTarget(list[j], depth + 1, visiting);
+          if (sub === "EMPTY") continue;
+          if (sub === "PROXY") { res = "PROXY"; break; }
+          if (unified === null) unified = sub;
+          else if (unified !== sub) { res = "PROXY"; break; }
+        }
+        if (res === "EMPTY" && unified !== null) res = unified;
+      }
+    } else {
+      for (j = 0; j < list.length; j++) {
+        if (!list[j] || list[j] === nm) continue;
+        if (hasOwn(visiting, list[j])) { hitCycle = true; res = "PROXY"; break; }
+        sub = resolveTarget(list[j], depth + 1, visiting);
+        if (sub === "EMPTY") continue;
+        res = sub; break;
+      }
+      if (res === "EMPTY" && hasUse) res = "PROXY";
+    }
+    delete visiting[nm];
+    if (!hitCycle) memo[nm] = res;
+    return res;
+  }
   config["proxy-groups"].forEach(function (og) {
-    var first = (og.proxies && og.proxies.length) ? og.proxies[0] : "";
-    if (first === "DIRECT") groupMap[og.name] = "DIRECT";
-    else if (first === "REJECT" || first === "REJECT-DROP") groupMap[og.name] = first;
-    else groupMap[og.name] = "🚀 节点选择";
+    if (!og || !og.name) return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动") return;
+    var kind = resolveTarget(og.name, 0, {});
+    groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   });
   original.forEach(function (p) {
     if (p["dialer-proxy"] && groupMap[p["dialer-proxy"]]) delete p["dialer-proxy"];
