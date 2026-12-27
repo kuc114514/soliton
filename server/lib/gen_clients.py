@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """WindRush L3: render all client configs from canonical nodes.json (stdlib only).
 
+Accepts both v1.1 nodes.json (no schema_version/chain/endpoints) and v1.2
+(schema_version "1.2" with chain/endpoints). With multiple entry nodes,
+mihomo/sing-box outputs gain a url-test group over the entries.
+
 Usage: gen_clients.py <nodes.json> <out_dir> [--clients all|flclash,verge,mihomo,singbox,surge,shadowrocket,loon,qx,uris,sub]
 """
 import base64
@@ -12,6 +16,28 @@ import urllib.parse
 
 def fmt_host_url(host):
     return f"[{host}]" if (":" in host and not host.startswith("[")) else host
+
+
+def normalize(meta):
+    """Fill defaults so v1.1 and v1.2 nodes.json render identically."""
+    meta.setdefault("schema_version", "1.1")
+    meta.setdefault("version", "dev")
+    meta.setdefault("mode", "direct")
+    meta.setdefault("host", "__VPS_IP__")
+    meta.setdefault("probe_port", 0)
+    meta.setdefault("probe_path", "/generate_204")
+    meta.setdefault("udp", True)
+    meta.setdefault("chain", {"enabled": False, "remotes": []})
+    meta.setdefault("endpoints", [])
+    for n in meta.get("nodes", []):
+        n.setdefault("method", "2022-blake3-aes-128-gcm")
+    return meta
+
+
+def probe_url(meta):
+    if meta.get("probe_port"):
+        return f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+    return "http://www.gstatic.com/generate_204"
 
 
 def ss_uri(host, node):
@@ -90,13 +116,25 @@ def render_mihomo_yaml(meta):
         lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
         if meta["mode"] == "relay":
             lines.append('    dialer-proxy: "✈️ 前置中转"')
+    groups = []
+    if len(meta["nodes"]) > 1:
+        names = ", ".join(json.dumps(n["name"], ensure_ascii=False) for n in meta["nodes"])
+        groups += [
+            '  - name: "⚡ 风驰自动优选"',
+            "    type: url-test",
+            f"    url: {json.dumps(probe_url(meta))}",
+            "    interval: 180",
+            "    tolerance: 50",
+            f"    proxies: [{names}]",
+            '  - name: "⚡ 风驰"',
+            "    type: select",
+            f'    proxies: ["⚡ 风驰自动优选", {names}]',
+        ]
     if meta["mode"] == "relay":
-        probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
-        lines += [
-            "proxy-groups:",
+        groups += [
             '  - name: "⚡ 前置自动优选(到VPS)"',
             "    type: url-test",
-            f"    url: {json.dumps(probe_url)}",
+            f"    url: {json.dumps(probe_url(meta))}",
             "    interval: 180",
             "    tolerance: 25",
             "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
@@ -104,6 +142,8 @@ def render_mihomo_yaml(meta):
             "    type: select",
             '    proxies: ["⚡ 前置自动优选(到VPS)"]',
         ]
+    if groups:
+        lines += ["proxy-groups:"] + groups
     return "\n".join(lines) + "\n"
 
 
@@ -125,6 +165,14 @@ def render_singbox_client(meta):
         if meta["mode"] == "relay":
             ob["detour"] = "transit-select"
         outbounds.append(ob)
+    if len(meta["nodes"]) > 1:
+        names = [n["name"] for n in meta["nodes"]]
+        outbounds = [
+            {"type": "selector", "tag": "windrush-select",
+             "outbounds": ["windrush-auto"] + names, "default": "windrush-auto"},
+            {"type": "urltest", "tag": "windrush-auto", "outbounds": names,
+             "url": probe_url(meta), "interval": "3m", "tolerance": 50},
+        ] + outbounds
     doc = {
         "_comment": f"WindRush v{meta['version']} sing-box/Nekoray/HomeProxy outbounds "
                     "(relay mode: define your transit outbound with tag 'transit-select')",
@@ -209,7 +257,7 @@ def main():
     if len(args) != 2:
         sys.exit("usage: gen_clients.py <nodes.json> <out_dir> [--clients=all|flclash,verge,...]")
     with open(args[0], encoding="utf-8") as f:
-        meta = json.load(f)
+        meta = normalize(json.load(f))
     out_dir = args[1]
     os.makedirs(out_dir, exist_ok=True)
 

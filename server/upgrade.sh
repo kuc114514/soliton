@@ -24,7 +24,7 @@ echo "upgrading: $OLD_VER -> $NEW_VER"
 # restore previous settings (v1 config.env lacks newer fields: defaults keep old behavior,
 # notably probe_path falls back to /generate_204 inside install.sh when --keep-credentials)
 mode=relay; base_port=9080; count=""; target_base=8080; target_proto=ss
-probe_port=""; probe_path=""; public_host=""; public_port=""; no_udp=0
+probe_port=""; probe_path=""; public_host=""; public_port=""; no_udp=0; remote_enabled=0
 if [ -f "$CONF_DIR/config.env" ]; then
   # shellcheck disable=SC1091
   . "$CONF_DIR/config.env"
@@ -39,6 +39,11 @@ ARGS=(--mode "$mode" --port "$base_port" --target-base "$target_base" --target-p
 [ "$no_udp" = "1" ] && ARGS+=(--no-udp)
 [ -n "${WINDRUSH_TARGET_PASSWORD:-}" ] && ARGS+=(--target-password "$WINDRUSH_TARGET_PASSWORD")
 
+if [ "$remote_enabled" = "1" ]; then
+  echo "[WARN] previous install used a remote chain; remote URIs/passwords are never stored,"
+  echo "       so upgrade cannot restore it automatically. Re-run install with"
+  echo "       --remote-targets-file <file> to re-enable the chain."
+fi
 if bash "$SCRIPT_DIR/install.sh" "${ARGS[@]}"; then
   echo "upgrade done: v$NEW_VER (passwords & probe path kept; client configs regenerated for all clients)"
 else

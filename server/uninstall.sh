@@ -38,6 +38,7 @@ rm -f /etc/systemd/system/windrush.service /etc/systemd/system/windrush-probe.se
 rm -f /etc/systemd/system/latency-accel.service /etc/systemd/system/latency-accel-probe.service
 rm -f "$HOME/.config/systemd/user/windrush.service" "$HOME/.config/systemd/user/windrush-probe.service"
 rm -f /etc/init.d/windrush /etc/init.d/windrush-probe
+rm -f /usr/local/bin/windrush "$HOME/.local/bin/windrush"
 rc-update del windrush default >/dev/null 2>&1 || true
 rc-update del windrush-probe default >/dev/null 2>&1 || true
 if [ "$(id -u)" = "0" ]; then

@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v1.1.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.2.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20h2mux-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -19,7 +19,7 @@
 
 ---
 
-> **v1.1.0 已发布**：全环境自适应（全发行版/OpenVZ/LXC/老内核/OpenRC/非 root/IPv6-only/NAT）+ 全客户端一次生成（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）。详见 [CHANGELOG](CHANGELOG.md)。
+> **v1.2.0 已发布**：远程链式出站 + 多落地（urltest 自动优选/故障切换）、`windrush status` 七项体检、`windrush share` 一次性 token 扫码导入、`windrush check` 多入口探活。100% 向后兼容 v1.1（不传远程目标时行为不变）。详见 [CHANGELOG](CHANGELOG.md)。
 
 ## 适用场景
 
@@ -29,7 +29,7 @@
 |---|---|---|---|
 | **机场中转 → 自有 VPS 落地** | `relay` | 内核 + h2mux + 204 探针 | 消除中转段重复握手，自动优选到 VPS 真实最快的入口 |
 | **链式代理 / 住宅 IP / 家宽出口** | `relay` | 内核 + h2mux + 204 探针 | 高延迟多跳链路 TTFB 降幅最明显 |
-| **多台自建 VPS 中转**（入口机 → 落地机） | `relay` | 内核 + h2mux + 204 探针 | 入口到落地保持长连接复用，多入口自动测速优选 |
+| **多台自建 VPS 中转**（入口机 → 落地机） | `relay` + `--remote-targets-file` | 内核 + h2mux + 204 探针 + 链式出站 | 入口到落地保持长连接复用；多落地 `urltest` 自动选最快、挂了自动切换 |
 | **直连自建 VPS 节点**（无中转） | `direct` | 内核 + h2mux | 降低网页首屏、API/AI 对话等短连接首包延迟（无需探针） |
 | **已有节点仅做系统调优** | `kernel-only` | 仅内核 sysctl | 不装 sing-box，零侵入叠加 BBR/fq/抗慢启动/低缓冲膨胀 |
 | 网游 UDP / 单线程带宽跑分 | 不适用 | — | 本方案聚焦 TCP TTFB 与短连接响应，不加速 UDP，不突破物理带宽 |
@@ -129,6 +129,12 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--no-udp` | — | UDP 不通/QoS 网络：客户端写 `udp: false` |
 | `--clients` | `all` | 只生成指定客户端配置 |
 | `--dry-run` | — | 只在 `./out/` 生成样本，不改系统 |
+| `--remote-target` | — | 远程落地 URI（可重复）：`ss2022://method:pass@host:port#tag` / `socks5://[user:pass@]host:port#tag`，IPv6 用 `[addr]:port` |
+| `--remote-targets-file` | — | 每行一个远程 URI（`#` 注释）；**推荐**：密码不进进程列表 |
+| `--outbound-strategy` | `urltest` | 多落地策略：`urltest` 自动测速+故障切换 / `selector` 固定首选 |
+| `--remote-mux` | `on` | 到 ss2022 远端的 h2mux 复用（socks5 忽略） |
+| `--urltest-url` | gstatic 204 | 多落地测速 URL |
+| `--keep-local-direct` | — | 首入口保留本机直连，其余入口链到远程落地 |
 
 </details>
 
@@ -154,6 +160,40 @@ FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，rela
 
 测速对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`（直连 vs 代理 TTFB 中位数）。
 
+### 3. 远程链式 / 多落地（v1.2）
+
+入口机只做加速、流量再链到一台或多台落地机（替代本机回环出口）：
+
+```bash
+# 推荐：URI 写文件，避免密码出现在 ps aux 里
+cat > /root/remotes.txt <<'EOF'
+ss2022://2022-blake3-aes-128-gcm:<落地密码>@<落地IP>:443#jp-1
+socks5://<user>:<pass>@<住宅出口IP>:1080#us-resi
+EOF
+chmod 600 /root/remotes.txt
+sudo bash server/install.sh --mode relay --count 3 \
+  --remote-targets-file /root/remotes.txt --keep-local-direct
+# 单落地也可以直接传：--remote-target 'ss2022://...@host:443#jp-1'
+```
+
+多落地默认 `urltest`（每 3 分钟测速、自动切最快、挂了自动故障切换）；`--outbound-strategy selector` 则固定用第一个。`--keep-local-direct` 让首入口（⚡ 风驰落地）保持本机直连、其余入口走链式；直连永不进 urltest 组（否则直连延迟最低会把流量全吸走）。防环路路由自动生成（私有段、远端 IP/域名直连）。远程密码只写进 `sing-box.json`（600），不会出现在 `nodes.json`、`config.env` 或任何日志里。
+
+### 4. 运维体检与一次性扫码（v1.2 `windrush` CLI）
+
+```bash
+windrush status            # 七项体检：环境/服务/监听/204探针/内核/出站/权限
+windrush status --json     # 机器可读；退出码 0 健康 / 2 降级 / 1 不健康 / 64 参数错
+windrush check             # 多入口并发探活（默认读 nodes.json 的 endpoints）
+windrush check --endpoint tcp://<IP>:9080 --endpoint http://<IP>:18080/p/xxxx
+windrush share             # 一次性订阅：打印 URL + 二维码，拉取一次即焚
+windrush share --format uri --ttl 180
+windrush share --local-only --port 18080   # 最安全：本地 ssh -L 18080:127.0.0.1:18080 user@server 后导入
+```
+
+定时巡检一行接 cron 告警：`*/10 * * * * windrush status --json >/dev/null || echo windrush unhealthy | mail -s alert you@example.com`（降级退出码 2、故障 1，按需区分）。
+
+`windrush share` 安全边界（明说）：256-bit 一次性 token、默认 180 秒过期（硬上限 600 秒）、成功拉取后立即销毁、错误请求 10 次自毁、不落日志、内容只在内存生成；但传输是**短时明文 HTTP**（自签 TLS 会被手机客户端拒收），token 本身就是钥匙——不要把 URL 发到公开渠道，介意就用 `--local-only` + `ssh -L`。WindRush 不会替你改防火墙规则：公网拉取需自己放行所用端口。二维码依赖系统 `qrencode`，没有时只打印 URL 并明说（不假装有码）。
+
 ## 升级与回滚
 
 ```bash
@@ -167,8 +207,9 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 
 - [x] **v1.0.0** 内核调优 + SS2022/h2mux + 204 探针 + 三模式 + 一键接入 + 客户端脚本自动生成
 - [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针随机路径+双栈、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
-- [ ] **v1.2.0** 多拓扑 + 可观测：远程链式出站、多落地、`windrush status` 体检、一次性 token 临时订阅扫码导入、多入口健康检查
-- [ ] **v2.0.0** 多协议引擎：Reality/Hysteria2/TUIC/Trojan 同机共存、证书自动化、配置 schema v2 自动迁移
+- [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 七项体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
+- [ ] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出
+- [ ] **v2.0.0** 域名/TLS 生态：Trojan/TUIC、ACME 证书自动化、GeoIP/GeoSite 分流、多用户
 
 ## FAQ
 

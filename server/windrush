@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""风驰 WindRush CLI (v1.2): status / check / share. Python3 stdlib only.
+
+  windrush status [--json] [--conf-dir DIR]
+      Seven read-only health checks. Exit 0 healthy / 2 degraded /
+      1 unhealthy / 64 usage error. Never prints any password.
+  windrush check [--endpoint TARGET ...] [--endpoints-file FILE]
+                 [--timeout SEC] [--json] [--conf-dir DIR]
+      Concurrent multi-entry probe (http(s) = expect 204, tcp:// = connect).
+      Defaults to endpoints[] in nodes.json. Exit 0 all up / 2 partial / 1 all down.
+  windrush share [--format clash|singbox|uri] [--ttl SEC] [--port N]
+                 [--bind ADDR | --local-only] [--host HOST] [--max-uses N]
+                 [--no-qr] [--conf-dir DIR]
+      One-time-token temporary subscription server: token burns after
+      --max-uses successful GETs (default 1), 10 bad requests self-destruct
+      (exit 3), HEAD/OPTIONS get 405 without consuming a use, TTL capped
+      at 600s. Plain HTTP by design (short-lived); use --local-only + ssh -L
+      for the safest path. QR via qrencode when present, honest note otherwise.
+"""
+import argparse
+import base64
+import concurrent.futures
+import hmac
+import http.client
+import json
+import os
+import platform
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+EXIT_OK, EXIT_UNHEALTHY, EXIT_DEGRADED, EXIT_USAGE, EXIT_SELF_DESTRUCT = 0, 1, 2, 64, 3
+SHARE_TTL_MAX = 600
+SHARE_MAX_ERRORS = 10
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(EXIT_USAGE)
+
+
+def conf_dir_default():
+    env = os.environ.get("WINDRUSH_CONF_DIR")
+    if env:
+        return env
+    if os.path.isdir("/etc/windrush"):
+        return "/etc/windrush"
+    return os.path.expanduser("~/.config/windrush")
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def fmt_host(h):
+    return f"[{h}]" if (":" in h and not h.startswith("[")) else h
+
+
+# --------------------------------------------------------------------------
+# shared probing helpers
+# --------------------------------------------------------------------------
+
+def tcp_probe(host, port, timeout):
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, round((time.monotonic() - t0) * 1000, 1), None
+    except OSError as e:
+        return False, None, type(e).__name__ if not isinstance(e, socket.timeout) else "timeout"
+
+
+def http204_probe(url, timeout):
+    t0 = time.monotonic()
+    try:
+        parts = urllib.parse.urlsplit(url)
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = cls(parts.hostname, parts.port, timeout=timeout)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        conn.request("GET", path, headers={"User-Agent": "windrush-check"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        rtt = round((time.monotonic() - t0) * 1000, 1)
+        return resp.status == 204, resp.status, rtt, (None if resp.status == 204 else f"http_{resp.status}")
+    except Exception as e:  # noqa: BLE001 - probe must report, not crash
+        return False, None, None, "timeout" if isinstance(e, (socket.timeout, TimeoutError)) else type(e).__name__
+
+
+def listening_ports():
+    """Set of TCP ports in LISTEN state, from /proc/net/tcp{,6} (no ss dep)."""
+    ports = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    fields = line.split()
+                    if len(fields) > 3 and fields[3] == "0A":  # LISTEN
+                        ports.add(int(fields[1].rsplit(":", 1)[1], 16))
+        except OSError:
+            continue
+    if not ports and shutil.which("ss"):
+        try:
+            out = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                for tok in line.split():
+                    if ":" in tok and tok.rsplit(":", 1)[1].isdigit():
+                        ports.add(int(tok.rsplit(":", 1)[1]))
+        except Exception:  # noqa: BLE001
+            pass
+    return ports
+
+
+def _proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def proc_scan(match):
+    """[(pid, rss_kb)] for processes whose argv satisfies match(argv).
+
+    argv-based (not substring) so a shell merely quoting the words in its
+    command line is not mistaken for the daemon.
+    """
+    hits = []
+    me = os.getpid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return hits
+    for pid_s in pids:
+        pid = int(pid_s)
+        if pid == me:
+            continue
+        argv = _proc_argv(pid)
+        if not argv or not match(argv):
+            continue
+        rss = None
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        rss = int(line.split()[1])
+        except OSError:
+            pass
+        hits.append((pid, rss))
+    return hits
+
+
+def _is_singbox(argv):
+    base = os.path.basename(argv[0])
+    if base == "sing-box":
+        return True
+    # launched via absolute path token or wrapper: "sing-box" token + run/check
+    return any(os.path.basename(a) == "sing-box" for a in argv[:2]) and \
+        any(a in ("run", "check") for a in argv[1:4])
+
+
+def _is_share(argv):
+    head = [os.path.basename(a) for a in argv[:2]]
+    return "windrush" in head and "share" in argv[1:4]
+
+
+def read_sysctl(key, mock_env=None):
+    if mock_env and os.environ.get(mock_env):
+        return os.environ[mock_env]
+    try:
+        with open("/proc/sys/" + key.replace(".", "/"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def detect_virt():
+    if os.environ.get("WR_MOCK_VIRT"):
+        return os.environ["WR_MOCK_VIRT"]
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return "container"
+    if os.path.exists("/proc/user_beancounters"):
+        return "openvz"
+    if shutil.which("systemd-detect-virt"):
+        try:
+            out = subprocess.run(["systemd-detect-virt"], capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+            return out or "none"
+        except Exception:  # noqa: BLE001
+            pass
+    return "none"
+
+
+def detect_init(is_root):
+    if os.environ.get("WR_MOCK_INIT"):
+        return os.environ["WR_MOCK_INIT"]
+    if is_root and os.path.isdir("/run/systemd/system"):
+        return "systemd"
+    if is_root and shutil.which("rc-service"):
+        return "openrc"
+    if not is_root and shutil.which("systemctl"):
+        return "systemd-user"
+    return "ctl"
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+def cmd_status(args):
+    conf = args.conf_dir
+    cfg_path = os.path.join(conf, "sing-box.json")
+    nodes_path = os.path.join(conf, "nodes.json")
+    checks = {}
+
+    is_root = (os.environ.get("WR_MOCK_IS_ROOT") == "1") if os.environ.get("WR_MOCK_IS_ROOT") \
+        else (os.geteuid() == 0 if hasattr(os, "geteuid") else False)
+    virt = detect_virt()
+    checks["runtime"] = {
+        "status": "ok",
+        "os": platform.system().lower(),
+        "kernel": os.environ.get("WR_MOCK_KERNEL") or platform.release(),
+        "virt": virt,
+        "is_root": bool(is_root),
+        "init": detect_init(is_root),
+    }
+
+    cfg = None
+    cfg_error = None
+    if os.path.isfile(cfg_path):
+        try:
+            cfg = load_json(cfg_path)
+        except Exception as e:  # noqa: BLE001
+            cfg_error = type(e).__name__
+    nodes = None
+    if os.path.isfile(nodes_path):
+        try:
+            nodes = load_json(nodes_path)
+        except Exception:  # noqa: BLE001
+            nodes = None
+
+    # service: config validity (sing-box check when binary present) + process
+    procs = proc_scan(_is_singbox)
+    svc = {"active": bool(procs),
+           "pid": procs[0][0] if procs else None,
+           "rss_kb": procs[0][1] if procs else None,
+           "config_present": cfg is not None or os.path.isfile(cfg_path),
+           "config_valid": None}
+    if cfg is None:
+        svc["status"] = "fail"
+        svc["error"] = "config_missing" if not os.path.isfile(cfg_path) else f"config_invalid:{cfg_error}"
+        svc["config_valid"] = False
+    else:
+        binary = shutil.which("sing-box") or os.environ.get("WINDRUSH_SINGBOX_BIN")
+        if binary and os.path.isfile(binary):
+            try:
+                r = subprocess.run([binary, "check", "-c", cfg_path],
+                                   capture_output=True, text=True, timeout=15)
+                svc["config_valid"] = r.returncode == 0
+                svc["config_check"] = "sing-box check"
+            except Exception:  # noqa: BLE001
+                svc["config_valid"] = None
+        else:
+            svc["config_valid"] = True  # JSON parses; binary unavailable to verify deeper
+            svc["config_check"] = "json_only (sing-box binary not found)"
+        if svc["config_valid"] is False:
+            svc["status"] = "fail"
+            svc["error"] = "sing-box check failed"
+        elif not procs:
+            svc["status"] = "fail"
+            svc["error"] = "process_not_running"
+        elif svc.get("config_check", "").startswith("json_only"):
+            svc["status"] = "warn"
+        else:
+            svc["status"] = "ok"
+    checks["service"] = svc
+
+    # listen: inbound ports + probe port
+    want = []
+    if cfg:
+        for ib in cfg.get("inbounds", []):
+            if isinstance(ib, dict) and ib.get("listen_port"):
+                want.append(int(ib["listen_port"]))
+    probe_port = int((nodes or {}).get("probe_port") or 0)
+    probe_path = (nodes or {}).get("probe_path") or "/generate_204"
+    if probe_port:
+        want.append(probe_port)
+    listening = listening_ports()
+    ports_info = [{"port": p, "proto": "tcp", "listening": p in listening} for p in want]
+    if not want:
+        checks["listen"] = {"status": "skip", "ports": []}
+    else:
+        checks["listen"] = {
+            "status": "ok" if all(p["listening"] for p in ports_info) else "fail",
+            "ports": ports_info,
+        }
+
+    # probe_204
+    if probe_port:
+        ok, status, rtt, err = http204_probe(f"http://127.0.0.1:{probe_port}{probe_path}", 2)
+        checks["probe_204"] = {"status": "ok" if ok else "fail", "http_status": status,
+                               "rtt_ms": rtt, "error": err}
+    else:
+        checks["probe_204"] = {"status": "skip", "http_status": None, "rtt_ms": None}
+
+    # kernel: never fail on OpenVZ/container/non-root
+    cc = read_sysctl("net.ipv4.tcp_congestion_control", "WR_MOCK_TCP_CC")
+    qdisc = read_sysctl("net.core.default_qdisc", "WR_MOCK_QDISC")
+    kernel = {"cc": cc, "qdisc": qdisc,
+              "rmem_max": read_sysctl("net.core.rmem_max"),
+              "wmem_max": read_sysctl("net.core.wmem_max")}
+    restricted = virt in ("openvz", "container", "lxc") or not is_root
+    if cc == "bbr":
+        kernel["status"] = "ok"
+    elif restricted:
+        kernel["status"] = "skip"
+        kernel["note"] = "kernel tuning unavailable in this environment (not a failure)"
+    else:
+        kernel["status"] = "warn"
+        kernel["note"] = "BBR not active"
+    checks["kernel"] = kernel
+
+    # outbounds: whitelist fields only, passwords are never read into output
+    remotes = []
+    strategy = None
+    if cfg:
+        chain_tags = {r.get("tag") for r in ((nodes or {}).get("chain") or {}).get("remotes") or []}
+        member_tags = set()
+        for ob in cfg.get("outbounds", []):
+            if isinstance(ob, dict) and ob.get("type") in ("urltest", "selector"):
+                strategy = ob.get("type")
+                member_tags.update(ob.get("outbounds") or [])
+        for ob in cfg.get("outbounds", []):
+            if not isinstance(ob, dict) or not ob.get("server"):
+                continue
+            tag = str(ob.get("tag", ""))
+            is_remote = (
+                tag in chain_tags or tag in member_tags or tag.startswith("remote-")
+                or (ob.get("type") in ("shadowsocks", "socks", "http")
+                    and not tag.startswith("loop-")
+                    and ob.get("server") not in ("127.0.0.1", "::1", "localhost"))
+            )
+            if is_remote:
+                remotes.append({"tag": tag, "type": ob.get("type"),
+                                "server": ob.get("server"),
+                                "port": int(ob.get("server_port") or 0)})
+    if not remotes:
+        checks["outbounds"] = {"status": "ok", "mode": "direct", "strategy": None, "targets": []}
+    else:
+        def probe(r):
+            ok, rtt, err = tcp_probe(r["server"], r["port"], 3)
+            return {**r, "reachable": ok, "rtt_ms": rtt, "error": err}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            targets = list(ex.map(probe, remotes))
+        up = sum(1 for t in targets if t["reachable"])
+        checks["outbounds"] = {
+            "status": "ok" if up == len(targets) else ("warn" if up else "fail"),
+            "mode": "chain", "strategy": strategy or "single", "targets": targets,
+            "up": up, "total": len(targets),
+        }
+
+    # security: config permissions + stale share processes
+    def mode_of(path):
+        try:
+            return "0%o" % (os.stat(path).st_mode & 0o777)
+        except OSError:
+            return None
+    cfg_mode = mode_of(cfg_path)
+    nodes_mode = mode_of(nodes_path)
+    wide = [m for m in (cfg_mode, nodes_mode) if m and int(m, 8) & 0o037]
+    stale = len(proc_scan(_is_share))
+    checks["security"] = {
+        "status": "warn" if (wide or stale) else "ok",
+        "config_mode": cfg_mode, "nodes_mode": nodes_mode,
+        "stale_share_procs": stale,
+    }
+
+    statuses = [c["status"] for c in checks.values()]
+    if "fail" in statuses:
+        overall, code = "unhealthy", EXIT_UNHEALTHY
+    elif "warn" in statuses:
+        overall, code = "degraded", EXIT_DEGRADED
+    else:
+        overall, code = "healthy", EXIT_OK
+
+    mode_name = (nodes or {}).get("mode") or "unknown"
+    if checks["outbounds"].get("mode") == "chain":
+        mode_name = f"{mode_name}-chain"
+    result = {
+        "schema_version": "1.2",
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "overall": overall, "exit_code": code, "mode": mode_name, "checks": checks,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        label = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]", "skip": "[SKIP]"}
+        color = {"ok": "\033[32m", "warn": "\033[33m", "fail": "\033[31m", "skip": "\033[90m"}
+        for name, c in checks.items():
+            tag = label[c["status"]]
+            if use_color:
+                tag = color[c["status"]] + tag + "\033[0m"
+            detail = _status_detail(name, c)
+            print(f"{tag} {name:<10} {detail}")
+        ob = checks["outbounds"]
+        rem = f" | remotes={ob['up']}/{ob['total']} up" if ob.get("mode") == "chain" else ""
+        print(f"Overall: {overall.upper()} (exit {code}) | mode={mode_name}{rem}")
+    return code
+
+
+def _status_detail(name, c):
+    if name == "runtime":
+        return f"{c['os']} kernel={c['kernel']} virt={c['virt']} root={c['is_root']} init={c['init']}"
+    if name == "service":
+        if c.get("error"):
+            return c["error"]
+        return f"pid={c['pid']} rss_kb={c['rss_kb']} config_valid={c['config_valid']}"
+    if name == "listen":
+        return " ".join(f"{p['port']}:{'up' if p['listening'] else 'DOWN'}" for p in c["ports"]) or "no ports configured"
+    if name == "probe_204":
+        return f"http={c['http_status']} rtt_ms={c['rtt_ms']}" if c["status"] != "skip" else "not configured"
+    if name == "kernel":
+        return f"cc={c['cc']} qdisc={c['qdisc']}" + (f" ({c['note']})" if c.get("note") else "")
+    if name == "outbounds":
+        if c.get("mode") != "chain":
+            return "direct (no remote chain)"
+        return " ".join(f"{t['tag']}={'up' if t['reachable'] else 'DOWN'}"
+                        f"({t['rtt_ms']}ms)" if t["reachable"] else f"{t['tag']}=DOWN({t['error']})"
+                        for t in c["targets"])
+    if name == "security":
+        return f"config_mode={c['config_mode']} nodes_mode={c['nodes_mode']} stale_share={c['stale_share_procs']}"
+    return ""
+
+
+# --------------------------------------------------------------------------
+# check
+# --------------------------------------------------------------------------
+
+def parse_endpoint(raw):
+    raw = raw.strip()
+    if raw.startswith(("http://", "https://")):
+        return {"target": raw, "probe_type": "http_204"}
+    if raw.startswith("tcp://"):
+        parts = urllib.parse.urlsplit(raw)
+        if not parts.hostname or not parts.port:
+            raise ValueError(f"bad tcp endpoint: {raw}")
+        return {"target": raw, "probe_type": "tcp", "host": parts.hostname, "port": parts.port}
+    # bare host:port or [ipv6]:port
+    parts = urllib.parse.urlsplit("tcp://" + raw)
+    if not parts.hostname or not parts.port:
+        raise ValueError(f"bad endpoint: {raw} (use http(s)://.../path or tcp://host:port)")
+    return {"target": f"tcp://{raw}", "probe_type": "tcp", "host": parts.hostname, "port": parts.port}
+
+
+def cmd_check(args):
+    targets = list(args.endpoint or [])
+    if args.endpoints_file:
+        try:
+            with open(args.endpoints_file, encoding="utf-8") as f:
+                targets += [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+        except OSError as e:
+            print(f"[ERR] cannot read endpoints file: {e}", file=sys.stderr)
+            return EXIT_USAGE
+    if not targets:
+        nodes_path = os.path.join(args.conf_dir, "nodes.json")
+        try:
+            nodes = load_json(nodes_path)
+        except Exception:  # noqa: BLE001
+            print(f"[ERR] no --endpoint given and cannot read {nodes_path}", file=sys.stderr)
+            return EXIT_USAGE
+        for ep in nodes.get("endpoints") or []:
+            if isinstance(ep, dict) and ep.get("target"):
+                targets.append(ep["target"])
+            elif isinstance(ep, str):
+                targets.append(ep)
+        if not targets and nodes.get("host") and nodes.get("nodes"):
+            # v1.1 nodes.json has no endpoints[]: derive from nodes + probe
+            if nodes.get("probe_port"):
+                targets.append(f"http://{fmt_host(nodes['host'])}:{nodes['probe_port']}"
+                               f"{nodes.get('probe_path') or '/generate_204'}")
+            for n in nodes["nodes"]:
+                targets.append(f"tcp://{fmt_host(nodes['host'])}:{n['port']}")
+    if not targets:
+        print("[ERR] no endpoints to check", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        eps = [parse_endpoint(t) for t in targets]
+    except ValueError as e:
+        print(f"[ERR] {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.timeout <= 0:
+        print("[ERR] --timeout must be > 0", file=sys.stderr)
+        return EXIT_USAGE
+
+    def probe(ep):
+        if ep["probe_type"] == "http_204":
+            ok, status, rtt, err = http204_probe(ep["target"], args.timeout)
+            return {"target": ep["target"], "probe_type": "http_204",
+                    "status": "up" if ok else "down", "http_status": status,
+                    "rtt_ms": rtt, "error": err}
+        ok, rtt, err = tcp_probe(ep["host"], ep["port"], args.timeout)
+        return {"target": ep["target"], "probe_type": "tcp",
+                "status": "up" if ok else "down", "http_status": None,
+                "rtt_ms": rtt, "error": err}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(probe, eps))
+    up = sum(1 for r in results if r["status"] == "up")
+    code = EXIT_OK if up == len(results) else (EXIT_DEGRADED if up else EXIT_UNHEALTHY)
+    if args.json:
+        print(json.dumps({"schema_version": "1.2", "up_count": up,
+                          "total_count": len(results), "exit_code": code,
+                          "results": results}, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            extra = f"{r['rtt_ms']}ms" if r["status"] == "up" else str(r["error"])
+            print(f"[{'UP' if r['status'] == 'up' else 'DOWN'}] {r['target']} ({r['probe_type']}, {extra})")
+        print(f"Endpoints: {up}/{len(results)} up (exit {code})")
+    return code
+
+
+# --------------------------------------------------------------------------
+# share
+# --------------------------------------------------------------------------
+
+def render_share(nodes, fmt):
+    """Render subscription content in memory from nodes.json (never to disk)."""
+    host = nodes.get("host") or "__VPS_IP__"
+    udp = nodes.get("udp", True)
+    entries = nodes.get("nodes") or []
+    if fmt == "uri":
+        lines = []
+        for n in entries:
+            userinfo = base64.urlsafe_b64encode(
+                f"{n.get('method', '2022-blake3-aes-128-gcm')}:{n['password']}".encode()
+            ).decode().rstrip("=")
+            lines.append(f"ss://{userinfo}@{fmt_host(host)}:{n['port']}"
+                         f"#{urllib.parse.quote(n['name'], safe='')}")
+        return ("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8"
+    if fmt == "singbox":
+        outbounds = []
+        for n in entries:
+            ob = {"type": "shadowsocks", "tag": n["name"], "server": host,
+                  "server_port": n["port"],
+                  "method": n.get("method", "2022-blake3-aes-128-gcm"),
+                  "password": n["password"],
+                  "multiplex": {"enabled": True, "protocol": "h2mux",
+                                "max_connections": 4, "min_streams": 4, "padding": False}}
+            if not udp:
+                ob["network"] = "tcp"
+            outbounds.append(ob)
+        if len(entries) > 1:
+            probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
+                     if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
+            outbounds.insert(0, {"type": "urltest", "tag": "windrush-auto",
+                                 "outbounds": [n["name"] for n in entries],
+                                 "url": probe, "interval": "3m", "tolerance": 50})
+        doc = {"_comment": "WindRush one-time share (sing-box outbounds)", "outbounds": outbounds}
+        return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode(), "application/json"
+    # clash / mihomo yaml
+    lines = ["# WindRush one-time share (Mihomo/Clash proxies)", "proxies:"]
+    for n in entries:
+        lines += [
+            f"  - name: {json.dumps(n['name'], ensure_ascii=False)}",
+            "    type: ss",
+            f"    server: {json.dumps(host)}",
+            f"    port: {n['port']}",
+            f"    cipher: {n.get('method', '2022-blake3-aes-128-gcm')}",
+            f"    password: {json.dumps(n['password'])}",
+            f"    udp: {'true' if udp else 'false'}",
+            "    tfo: true",
+            "    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }",
+        ]
+    if len(entries) > 1:
+        probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
+                 if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
+        names = ", ".join(json.dumps(n["name"], ensure_ascii=False) for n in entries)
+        lines += [
+            "proxy-groups:",
+            '  - name: "⚡ 风驰自动优选"',
+            "    type: url-test",
+            f"    url: {json.dumps(probe)}",
+            "    interval: 180",
+            "    tolerance: 50",
+            f"    proxies: [{names}]",
+        ]
+    return ("\n".join(lines) + "\n").encode(), "text/yaml; charset=utf-8"
+
+
+def cmd_share(args):
+    if args.ttl <= 0:
+        print("[ERR] --ttl must be > 0", file=sys.stderr)
+        return EXIT_USAGE
+    ttl = args.ttl
+    if ttl > SHARE_TTL_MAX:
+        print(f"[WARN] --ttl capped at {SHARE_TTL_MAX}s (one-time share must not become a standing service)",
+              file=sys.stderr)
+        ttl = SHARE_TTL_MAX
+    if args.max_uses < 1:
+        print("[ERR] --max-uses must be >= 1", file=sys.stderr)
+        return EXIT_USAGE
+    nodes_path = os.path.join(args.conf_dir, "nodes.json")
+    try:
+        nodes = load_json(nodes_path)
+    except Exception:  # noqa: BLE001
+        print(f"[ERR] cannot read {nodes_path}; run install first or pass --conf-dir", file=sys.stderr)
+        return EXIT_UNHEALTHY
+    if not nodes.get("nodes"):
+        print("[ERR] nodes.json has no nodes to share", file=sys.stderr)
+        return EXIT_UNHEALTHY
+    body, content_type = render_share(nodes, args.format)
+    token = secrets.token_urlsafe(32)  # 256-bit
+    bind = "127.0.0.1" if args.local_only else args.bind
+    state = {"uses": 0, "errors": 0, "done": threading.Event(), "exit": EXIT_OK}
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = ""
+        sys_version = ""
+
+        def log_message(self, *a):  # never log: token must not reach any log
+            pass
+
+        def _reply(self, code, payload=b"", ctype=None):
+            self.send_response_only(code)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("X-Robots-Tag", "noindex")
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        def _finish(self, code):
+            state["exit"] = code
+            state["done"].set()
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            prefix = "/s/"
+            given = path[len(prefix):] if path.startswith(prefix) else ""
+            if given and hmac.compare_digest(given, token):
+                with lock:
+                    state["uses"] += 1
+                    uses = state["uses"]
+                self._reply(200, body, content_type)
+                print(f"[share] delivered ({uses}/{args.max_uses}), "
+                      + ("token burned, exiting" if uses >= args.max_uses else "waiting"),
+                      file=sys.stderr, flush=True)
+                if uses >= args.max_uses:
+                    self._finish(EXIT_OK)
+            else:
+                with lock:
+                    state["errors"] += 1
+                    errors = state["errors"]
+                self._reply(404)
+                if errors >= SHARE_MAX_ERRORS:
+                    print(f"[share] {errors} bad requests, self-destructing", file=sys.stderr, flush=True)
+                    self._finish(EXIT_SELF_DESTRUCT)
+
+        def do_HEAD(self):  # client pre-probe must not burn the one-time use
+            self._reply(405)
+
+        do_OPTIONS = do_HEAD
+        do_POST = do_HEAD
+        do_PUT = do_HEAD
+        do_DELETE = do_HEAD
+
+    try:
+        server = ThreadingHTTPServer((bind, args.port), Handler)
+    except OSError as e:
+        print(f"[ERR] cannot bind {bind}:{args.port}: {e}", file=sys.stderr)
+        return EXIT_UNHEALTHY
+    server.daemon_threads = True
+    port = server.server_address[1]
+    host = args.host
+    if not host:
+        if args.local_only:
+            host = "127.0.0.1"
+        elif nodes.get("host") and nodes["host"] != "__VPS_IP__":
+            host = nodes["host"]
+        else:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(("8.8.8.8", 80))
+                host = s.getsockname()[0]
+                s.close()
+            except OSError:
+                host = "127.0.0.1"
+    url = f"http://{fmt_host(host)}:{port}/s/{token}"
+    print(f"一次性订阅 URL（{ttl}s 内有效，可用 {args.max_uses} 次，用后即焚）:")
+    print(url, flush=True)
+    if not args.no_qr:
+        qr = shutil.which("qrencode")
+        if qr:
+            try:
+                subprocess.run([qr, "-t", "ANSIUTF8"], input=url.encode(), check=False)
+            except Exception:  # noqa: BLE001
+                print("（qrencode 调用失败，请复制上方 URL 导入）")
+        else:
+            print("（未检测到 qrencode，无法显示二维码；请复制上方 URL 导入，"
+                  "或安装 qrencode 后重试）")
+    if args.local_only:
+        print(f"仅本机监听。本地转发后导入: ssh -L {port}:127.0.0.1:{port} user@server")
+    else:
+        print("注意: 短时明文 HTTP（一次性 token 保护）；请确认防火墙/安全组已放行该端口，"
+              "或改用 --local-only + ssh -L。WindRush 不会替你改防火墙规则。")
+    print("等待拉取…（Ctrl+C 立即销毁）", flush=True)
+
+    def expire():
+        if not state["done"].wait(ttl):
+            print("[share] TTL expired, token burned, exiting", file=sys.stderr, flush=True)
+            state["exit"] = EXIT_OK
+            server.shutdown()
+    threading.Thread(target=expire, daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        print("\n[share] interrupted, token burned", file=sys.stderr)
+        state["exit"] = EXIT_OK
+    finally:
+        server.server_close()
+    return state["exit"]
+
+
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share")
+    p.add_argument("--version", action="version", version="windrush 1.2.0")
+    sub = p.add_subparsers(dest="cmd")
+
+    ps = sub.add_parser("status", help="seven-item health check (never prints passwords)")
+    ps.add_argument("--json", action="store_true")
+    ps.add_argument("--conf-dir", default=conf_dir_default())
+    ps.set_defaults(fn=cmd_status)
+
+    pc = sub.add_parser("check", help="concurrent multi-entry probe")
+    pc.add_argument("--endpoint", action="append", default=[],
+                    help="http(s)://host:port/path (expect 204) or tcp://host:port; repeatable")
+    pc.add_argument("--endpoints-file")
+    pc.add_argument("--timeout", type=float, default=3)
+    pc.add_argument("--json", action="store_true")
+    pc.add_argument("--conf-dir", default=conf_dir_default())
+    pc.set_defaults(fn=cmd_check)
+
+    ph = sub.add_parser("share", help="one-time-token temporary subscription (burn after use)")
+    ph.add_argument("--format", choices=["clash", "singbox", "uri"], default="clash")
+    ph.add_argument("--ttl", type=int, default=180, help="seconds, capped at 600")
+    ph.add_argument("--port", type=int, default=0, help="0 = random free port")
+    ph.add_argument("--bind", default="0.0.0.0")
+    ph.add_argument("--local-only", action="store_true", help="bind 127.0.0.1 (use with ssh -L)")
+    ph.add_argument("--host", default="", help="host written into the printed URL")
+    ph.add_argument("--max-uses", type=int, default=1)
+    ph.add_argument("--no-qr", action="store_true")
+    ph.add_argument("--conf-dir", default=conf_dir_default())
+    ph.set_defaults(fn=cmd_share)
+
+    args = p.parse_args(argv)
+    if not getattr(args, "fn", None):
+        p.print_usage(sys.stderr)
+        return EXIT_USAGE
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

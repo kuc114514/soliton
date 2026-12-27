@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于风驰 WindRush v1.1.0：全环境自适应 + 全客户端一次生成。
+> 适用于风驰 WindRush v1.2.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + `windrush` 体检/扫码 CLI。
 
 ## 你需要什么
 
@@ -56,6 +56,27 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 - 打开网页/API 对话感受首包速度，或在客户端里对节点测延迟，与原节点对比。
 - 量化对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`。
 
+## 进阶：远程链式多落地 + 体检扫码（v1.2）
+
+入口机 → 落地机（可多台，自动选最快、挂了自动切）：
+
+```bash
+cat > /root/remotes.txt <<'EOF'
+ss2022://2022-blake3-aes-128-gcm:<落地密码>@<落地IP>:443#jp-1
+socks5://<user>:<pass>@<住宅出口IP>:1080#us-resi
+EOF
+chmod 600 /root/remotes.txt
+sudo bash server/install.sh --mode relay --count 3 --remote-targets-file /root/remotes.txt --keep-local-direct
+```
+
+`--keep-local-direct` = 首入口本机直连、其余走链式。日常运维：
+
+```bash
+windrush status     # 七项体检，绝不打印密码
+windrush check      # 多入口探活
+windrush share      # 一次性订阅 URL/二维码（默认 180 秒、拉一次即焚、短时明文 HTTP）
+```
+
 ## 常见问题
 
 | 现象 | 处理 |
@@ -68,3 +89,7 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 | 装不上/无 root/OpenVZ | 直接跑一键命令，自动降级用户态/应用层；看环境体检单提示 |
 | UDP 不通 | 安装加 `--no-udp` |
 | NAT 端口映射 | 安装加 `--public-host 对外IP --public-port 对外起始端口` |
+| 入口机链到落地机 | URI 写文件后 `--remote-targets-file remotes.txt`（多行=多落地，自动测速切换） |
+| 装完想体检 | `windrush status`（`--json` 给脚本/cron，退出码 0/2/1） |
+| 手机扫码导入 | `windrush share` 打印一次性 URL/二维码，拉取一次即焚；最安全用 `--local-only` + `ssh -L` |
+| 多入口哪个还活着 | `windrush check` |

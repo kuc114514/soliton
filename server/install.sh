@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v1.1: modular orchestrator
+# 风驰 WindRush installer v1.2: modular orchestrator
 #   L0 detect -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
 # Modes: relay (transit+loopback+probe) | direct | kernel-only
 set -euo pipefail
@@ -23,6 +23,12 @@ PUBLIC_PORT="${WINDRUSH_PUBLIC_PORT:-}"
 NO_UDP="${WINDRUSH_NO_UDP:-0}"
 CLIENTS="${WINDRUSH_CLIENTS:-all}"
 OUT_DIR="${WINDRUSH_OUT_DIR:-out}"
+REMOTE_TARGETS="${WINDRUSH_REMOTE_TARGETS:-}"
+REMOTE_TARGETS_FILE="${WINDRUSH_REMOTE_TARGETS_FILE:-}"
+OUTBOUND_STRATEGY="${WINDRUSH_OUTBOUND_STRATEGY:-urltest}"
+REMOTE_MUX="${WINDRUSH_REMOTE_MUX:-on}"
+URLTEST_URL="${WINDRUSH_URLTEST_URL:-http://www.gstatic.com/generate_204}"
+KEEP_LOCAL_DIRECT="${WINDRUSH_KEEP_LOCAL_DIRECT:-0}"
 DRY_RUN=0; INTERACTIVE=0; KEEP=0
 
 usage() {
@@ -44,6 +50,14 @@ Usage: bash server/install.sh [--mode relay|direct|kernel-only] [options]
   --public-port N        NAT mapped public base port (client configs use this)
   --no-udp               clients write udp:false (UDP blocked/QoS networks)
   --clients LIST         all|flclash,verge,mihomo,singbox,surge,shadowrocket,loon,qx,uris,sub
+  --remote-target URI    remote landing (repeatable): ss2022://method:pass@host:port#tag
+                         or socks5://[user:pass@]host:port#tag (IPv6: [addr]:port)
+  --remote-targets-file F  one remote URI per line (# comments); preferred: keeps
+                         passwords out of the process list (ps aux)
+  --outbound-strategy S  urltest (auto fastest+failover, default) | selector (fixed first)
+  --remote-mux on|off    h2mux to ss2022 remotes (default on; socks5 ignores)
+  --urltest-url URL      urltest probe URL (default gstatic generate_204)
+  --keep-local-direct    first entry stays local-direct; rest chain to remotes
   --interactive          wizard (environment summary + 2-3 questions)
   --keep-credentials     reuse existing passwords (upgrade)
   --dry-run              generate into --out-dir only, touch nothing
@@ -67,6 +81,15 @@ while [ $# -gt 0 ]; do
     --public-port) PUBLIC_PORT="$2"; shift 2;;
     --no-udp) NO_UDP=1; shift;;
     --clients) CLIENTS="$2"; shift 2;;
+    --remote-target)
+      echo "[WARN] --remote-target puts the remote password in the process list; prefer --remote-targets-file" >&2
+      REMOTE_TARGETS="${REMOTE_TARGETS:+$REMOTE_TARGETS
+}$2"; shift 2;;
+    --remote-targets-file) REMOTE_TARGETS_FILE="$2"; shift 2;;
+    --outbound-strategy) OUTBOUND_STRATEGY="$2"; shift 2;;
+    --remote-mux) REMOTE_MUX="$2"; shift 2;;
+    --urltest-url) URLTEST_URL="$2"; shift 2;;
+    --keep-local-direct) KEEP_LOCAL_DIRECT=1; shift;;
     --out-dir) OUT_DIR="$2"; shift 2;;
     --interactive) INTERACTIVE=1; shift;;
     --keep-credentials) KEEP=1; shift;;
@@ -78,6 +101,14 @@ done
 
 case "$MODE" in relay|direct|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;; esac
 case "$TARGET_PROTO" in ss|socks|http) ;; *) echo "bad target-proto: $TARGET_PROTO"; exit 1;; esac
+case "$OUTBOUND_STRATEGY" in urltest|selector) ;; *) echo "bad outbound-strategy: $OUTBOUND_STRATEGY (urltest|selector)"; exit 1;; esac
+case "$REMOTE_MUX" in on|off) ;; *) echo "bad remote-mux: $REMOTE_MUX (on|off)"; exit 1;; esac
+if [ -n "$REMOTE_TARGETS_FILE" ] && [ ! -f "$REMOTE_TARGETS_FILE" ]; then
+  echo "[ERR] --remote-targets-file not found: $REMOTE_TARGETS_FILE"; exit 1
+fi
+if { [ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ]; } && [ "$MODE" = "kernel-only" ]; then
+  echo "[ERR] --remote-target needs relay/direct mode (kernel-only has no sing-box)"; exit 1
+fi
 [ -z "$COUNT" ] && { [ "$MODE" = "direct" ] && COUNT=1 || COUNT=8; }
 [ -z "$PROBE_PORT" ] && { [ "$MODE" = "relay" ] && PROBE_PORT=18080 || PROBE_PORT=0; }
 
@@ -145,7 +176,8 @@ if [ "$WR_IS_NAT" = "1" ] && [ -z "$PUBLIC_PORT" ] && [ "$DRY_RUN" != "1" ]; the
 fi
 
 export MODE BASE_PORT COUNT TARGET_BASE TARGET_PROTO TARGET_METHOD TARGET_PASSWORD TARGET_USER \
-  PUBLIC_HOST PUBLIC_PORT PROBE_PORT PROBE_PATH NO_UDP VERSION
+  PUBLIC_HOST PUBLIC_PORT PROBE_PORT PROBE_PATH NO_UDP VERSION \
+  REMOTE_TARGETS REMOTE_TARGETS_FILE OUTBOUND_STRATEGY REMOTE_MUX URLTEST_URL KEEP_LOCAL_DIRECT
 OLD_CREDS_FILE=""
 [ "$KEEP" = "1" ] && [ -f "$WR_CONF_DIR/credentials.txt" ] && OLD_CREDS_FILE="$WR_CONF_DIR/credentials.txt"
 export OLD_CREDS_FILE
@@ -162,6 +194,11 @@ probe_path=$PROBE_PATH
 public_host=$PUBLIC_HOST
 public_port=$PUBLIC_PORT
 no_udp=$NO_UDP
+outbound_strategy=$OUTBOUND_STRATEGY
+remote_mux=$REMOTE_MUX
+urltest_url=$URLTEST_URL
+keep_local_direct=$KEEP_LOCAL_DIRECT
+remote_enabled=$([ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ] && echo 1 || echo 0)
 version=$VERSION
 EOF
   chmod 600 "$1"
@@ -182,6 +219,7 @@ if [ "$DRY_RUN" = "1" ]; then
     wr_write_service_files "$OUT_DIR/service" "${WR_BIN_DIR}/sing-box" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
   fi
   write_config_env "$OUT_DIR/config.env"
+  install -m 755 "$SCRIPT_DIR/windrush" "$OUT_DIR/windrush" 2>/dev/null || cp "$SCRIPT_DIR/windrush" "$OUT_DIR/windrush"
   echo "dry-run done (mode=$MODE init=$WR_INIT): $OUT_DIR/"
   exit 0
 fi
@@ -212,6 +250,8 @@ gen_all_clients "$WR_CONF_DIR/nodes.json" "$WR_CONF_DIR/client"
 cp "$SCRIPT_DIR/probe204.py" "$WR_CONF_DIR/probe204.py"
 echo "$VERSION" > "$WR_CONF_DIR/VERSION"
 write_config_env "$WR_CONF_DIR/config.env"
+mkdir -p "$WR_BIN_DIR"
+install -m 755 "$SCRIPT_DIR/windrush" "$WR_BIN_DIR/windrush"
 wr_install_services "$WR_SINGBOX_BIN" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
 
 echo
@@ -224,4 +264,5 @@ if command -v qrencode >/dev/null 2>&1 && [ -f "$WR_CONF_DIR/client/uris.txt" ];
   echo "首节点二维码(手机扫码导入):"
   head -n1 "$WR_CONF_DIR/client/uris.txt" | qrencode -t ANSIUTF8 || true
 fi
+echo "体检: windrush status   多入口: windrush check   一次性扫码导入: windrush share"
 echo "回滚: bash server/uninstall.sh   恢复备份: bash server/uninstall.sh --restore $BACKUP"
