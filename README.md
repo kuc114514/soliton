@@ -19,6 +19,8 @@
 
 ---
 
+> **v1.1.0 已发布**：全环境自适应（全发行版/OpenVZ/LXC/老内核/OpenRC/非 root/IPv6-only/NAT）+ 全客户端一次生成（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）。详见 [CHANGELOG](CHANGELOG.md)。
+
 ## 适用场景
 
 不止中转。凡是「链路长、跳数多、短连接多」的 TCP 场景都能吃到收益：
@@ -44,7 +46,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph Client["客户端 (FlClash / Clash Verge)"]
+    subgraph Client["客户端 (FlClash / Verge / Surge / sing-box / OpenWrt 等全客户端)"]
         U["应用请求"]
         SW{"运行模式"}
         UT["url-test 真实 RTT 优选"]
@@ -55,14 +57,14 @@ flowchart LR
     end
     subgraph VPS["自有 VPS (WindRush + 内核调优)"]
         SB["sing-box SS2022 + h2mux<br/>:9080 直出 / :9081+ 回环"]
-        P204["probe204 :18080/generate_204"]
+        P204["probe204 :18080 随机路径 /p/xxxx"]
         LOOP["原有本地出口 127.0.0.1:8081+<br/>(如住宅出口)"]
     end
     WEB(("目标网站 / API"))
     U --> SW
     SW -- "relay (dialer-proxy)" --> T1
     SW -. "按真实 RTT 优选" .-> UT
-    UT -. "探测 /generate_204" .-> T1
+    UT -. "探测随机路径 204" .-> T1
     T1 -- "h2mux 长连接复用" --> SB
     T1 -. "204 探针" .-> P204
     SW -- "direct (直连 h2mux)" --> SB
@@ -156,7 +158,7 @@ FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，rela
 
 ```bash
 sudo bash server/upgrade.sh     # 保留配置与密码平滑升级（先备份）
-sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 sysctl
+sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 sysctl（--purge 彻底清理 / --restore <备份> 回滚）
 ```
 
 客户端回滚：切回原节点或移除覆写脚本，原订阅全程未动。版本规则见 [版本与升级](docs/VERSIONING.md)，变更记录见 [CHANGELOG](CHANGELOG.md)。
