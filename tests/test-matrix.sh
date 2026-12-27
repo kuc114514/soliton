@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.1.0" bash -c "./server/windrush --version | grep -q '3.1.0'"
+check "windrush --version is 3.2.0" bash -c "./server/windrush --version | grep -q '3.2.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1192,7 +1192,7 @@ check "bench svg exists" test -f docs/assets/bench-compare.svg
 check "architecture svg exists" test -f docs/assets/architecture.svg
 check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
-check "VERSION is 3.1.0" bash -c "[ \"\$(cat VERSION)\" = 3.1.0 ]"
+check "VERSION is 3.2.0" bash -c "[ \"\$(cat VERSION)\" = 3.2.0 ]"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

@@ -29,7 +29,7 @@ const main = (config) => {
   var nodes = [];
   for (i = 0; i < NODES.length; i++) {
     var n = NODES[i];
-    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true } : { enabled: false } };
+    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 2, padding: false, "only-tcp": true } : { enabled: false } };
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     nodes.push(p);
   }
