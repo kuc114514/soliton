@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.0.0" bash -c "./server/windrush --version | grep -q '3.0.0'"
+check "windrush --version is 3.1.0" bash -c "./server/windrush --version | grep -q '3.1.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1137,6 +1137,62 @@ check "router mode -> conntrack tuning in sysctl" grep_q "nf_conntrack_max" "$O/
 # get.sh direct-first wizard order check
 check "get.sh defaults to direct-first --mode auto" grep -q -- "--mode auto" get.sh
 check "install.sh wizard puts direct-first as option 1" grep_q "1) 自动推荐 / 直连加速" server/install.sh
+
+# ---- v3.1: bench / detector expansion / --yes --config / doc assets ----
+echo "== v3.1 bench =="
+check "bench help" bash -c "python3 server/windrush bench --help | grep -q compare"
+python3 -m http.server 18199 --bind 127.0.0.1 >/dev/null 2>&1 &
+BENCH_HTTP_PID=$!
+sleep 1
+check "bench local save" python3 server/windrush bench --target http://127.0.0.1:18199/ --runs 2 --save "$TMP/bench-before.json"
+check "bench compare json verdict" bash -c "python3 server/windrush bench --target http://127.0.0.1:18199/ --runs 2 --compare '$TMP/bench-before.json' --json | grep -q verdict"
+kill "$BENCH_HTTP_PID" 2>/dev/null || true
+python3 - "$TMP/bench-before.json" <<'PYEOF'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["kind"] == "windrush-bench" and rep["targets"][0]["cold_ttfb_ms"]["n"] == 2
+# fabricate a much faster "before" -> compare must honestly say slower
+rep["targets"][0]["cold_ttfb_ms"]["p50"] = 0.01
+json.dump(rep, open(sys.argv[1].replace("before", "fast-before"), "w"))
+PYEOF
+python3 -m http.server 18199 --bind 127.0.0.1 >/dev/null 2>&1 &
+BENCH_HTTP_PID=$!
+sleep 1
+check "bench honest negative verdict" bash -c "python3 server/windrush bench --target http://127.0.0.1:18199/ --runs 2 --compare '$TMP/bench-fast-before.json' | grep -q 负优化"
+kill "$BENCH_HTTP_PID" 2>/dev/null || true
+check "bench bad runs usage exit" bash -c "python3 server/windrush bench --runs 0; [ \$? = 64 ]"
+
+echo "== v3.1 detector expansion =="
+cat > "$TMP/fix-v31.json" <<'EOF'
+{"processes":[{"pid":11,"argv":["/etc/v2ray-agent/xray","-config","/etc/v2ray-agent/conf.json"]},{"pid":12,"argv":["bt-panel"]},{"pid":13,"argv":["1panel"]}],"host_info":{"has_warp":true,"kernel":"6.1.0","virt":"kvm","can_sysctl":true,"has_bbr":true,"has_fq":true,"ram_mb":1024,"ipv4":true,"ipv6":false}}
+EOF
+check "detector v2ray-agent panel" bash -c "python3 server/lib/detector.py --detect-only --json --fixture '$TMP/fix-v31.json' | grep -q v2ray-agent"
+check "detector baota panel" bash -c "python3 server/lib/detector.py --detect-only --json --fixture '$TMP/fix-v31.json' | grep -q baota"
+check "detector 1panel" bash -c "python3 server/lib/detector.py --detect-only --json --fixture '$TMP/fix-v31.json' | grep -q 1panel"
+check "detector has_warp" bash -c "python3 server/lib/detector.py --detect-only --json --fixture '$TMP/fix-v31.json' | grep -q '\"has_warp\": true'"
+check "detector schema 3.1" bash -c "python3 server/lib/detector.py --detect-only --json --fixture '$TMP/fix-v31.json' | grep -q '\"schema_version\": \"3.1\"'"
+
+echo "== v3.1 --yes / --config / --save-config =="
+O="$TMP/v31-yes"
+run_case "v3.1 --yes auto non-interactive" "$O" "${MOCK_ENV[@]}" -- \
+  --yes --fixture "$TMP/fix-clean.json" --save-config "$TMP/profile.json"
+check "--yes generated config" test -f "$O/sing-box.json"
+check "profile saved" test -f "$TMP/profile.json"
+check "profile has no password" bash -c "! grep -qi password '$TMP/profile.json'"
+O="$TMP/v31-config"
+run_case "v3.1 --config reuse" "$O" "${MOCK_ENV[@]}" -- \
+  --config "$TMP/profile.json" --yes --fixture "$TMP/fix-clean.json"
+check "--config reuse generated" test -f "$O/sing-box.json"
+check "install help lists --yes" bash -c "bash server/install.sh --help | grep -q -- '--yes'"
+
+echo "== v3.1 doc assets =="
+check "gen_docs_assets --check" python3 scripts/gen_docs_assets.py --check
+check "wizard svg exists" test -f docs/assets/wizard-demo.svg
+check "bench svg exists" test -f docs/assets/bench-compare.svg
+check "architecture svg exists" test -f docs/assets/architecture.svg
+check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
+check "README roadmap v3.1" grep_q "v3.1.0" README.md
+check "VERSION is 3.1.0" bash -c "[ \"\$(cat VERSION)\" = 3.1.0 ]"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

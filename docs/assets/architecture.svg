@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="400" viewBox="0 0 980 400">
+<style>
+  .bg { fill: #0d1117; }
+  .title { fill: #f0b429; font: bold 20px sans-serif; }
+  .mono { fill: #e6edf3; font: 16px ui-monospace, Menlo, Consolas, monospace; white-space: pre; }
+</style>
+<rect class="bg" width="980" height="400" rx="14"/>
+<text x="28" y="40" class="title">风驰 WindRush 架构（直连 &gt; 中转 &gt; 指定IP）</text>
+<text x="28" y="78" class="mono">客户端 (FlClash/Verge/Mihomo/sing-box/Surge/...)</text>
+<text x="28" y="104" class="mono">   │  连接复用 h2mux：握手只付一次</text>
+<text x="28" y="130" class="mono">   ▼</text>
+<text x="28" y="156" class="mono">┌─ VPS ─────────────────────────────────────────────┐</text>
+<text x="28" y="182" class="mono">│ detector 只读探测 → planner 场景决策（不改原配置） │</text>
+<text x="28" y="208" class="mono">│ 内核底座 BBR+fq+slow_start_after_idle=0          │</text>
+<text x="28" y="234" class="mono">│ sing-box: SS2022 / Reality / Hysteria2 (opt-in)  │</text>
+<text x="28" y="260" class="mono">└───────────────────────────────────────────────────┘</text>
+<text x="28" y="286" class="mono">   ├─ 直连出口（默认，单 VPS 即可）</text>
+<text x="28" y="312" class="mono">   ├─ 中转链式（机场→VPS 段复用加速）</text>
+<text x="28" y="338" class="mono">   └─ 指定IP/住宅出口（split 分流 / global 全局）</text>
+<text x="28" y="364" class="mono">自测: windrush bench --save before.json → --compare before.json</text>
+</svg>

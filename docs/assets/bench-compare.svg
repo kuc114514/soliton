@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="322" viewBox="0 0 980 322">
+<style>
+  .bg { fill: #0d1117; }
+  .title { fill: #f0b429; font: bold 20px sans-serif; }
+  .mono { fill: #e6edf3; font: 16px ui-monospace, Menlo, Consolas, monospace; white-space: pre; }
+</style>
+<rect class="bg" width="980" height="322" rx="14"/>
+<text x="28" y="40" class="title">windrush bench 前后对比（演示数据）</text>
+<text x="28" y="78" class="mono">$ windrush bench --save before.json   # 部署前基线</text>
+<text x="28" y="104" class="mono">$ windrush bench --compare before.json  # 部署后对比</text>
+<text x="28" y="130" class="mono">── WindRush bench（冷=新连接 热=复用连接，p50/p95 ms）──</text>
+<text x="28" y="156" class="mono">  https://www.gstatic.com/generate_204</text>
+<text x="28" y="182" class="mono">    冷 TTFB p50=210.4 p95=260.1 | 热 TTFB p50=95.2 p95=120.7</text>
+<text x="28" y="208" class="mono">    DNS p50=8.1 TCP p50=142.0 TLS p50=48.3 | 失败 0</text>
+<text x="28" y="234" class="mono">  对比: 390.2ms -&gt; 210.4ms (+46.1%)</text>
+<text x="28" y="260" class="mono">  结论: 检测到有效提速（冷 TTFB p50 改善 ≥5%）</text>
+<text x="28" y="286" class="mono">  注: 改善 &lt;5% 会诚实提示「无显著变化」；变慢会提示叠加负优化建议回退。</text>
+</svg>

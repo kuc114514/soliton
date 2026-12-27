@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush v3.0.0 一键接入（直连优先 · 自动探测 · 无损并行）:
+# 风驰 WindRush v3.1.0 一键接入（直连优先 · 自动探测 · 无损并行）:
 #   直连优先向导: curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
 #   只读体检:     curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash -s -- --detect-only
 #   非 root:      curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
@@ -46,7 +46,7 @@ for _arg in "$@"; do
 done
 
 if [ -r /dev/tty ] && [ "$has_mode_or_detect" = "0" ]; then
-  echo "[INFO] WindRush v3.0.0 默认向导顺序：1) 直连加速（默认） > 2) 中转提速 > 3) 住宅出口（绝不修改已有节点配置）"
+  echo "[INFO] WindRush v3.1.0 默认向导顺序：1) 直连加速（默认） > 2) 中转提速 > 3) 住宅出口（绝不修改已有节点配置）"
   exec bash "$DIR/server/install.sh" --interactive --mode auto "$@" < /dev/tty
 elif [ -r /dev/tty ]; then
   exec bash "$DIR/server/install.sh" "$@" < /dev/tty

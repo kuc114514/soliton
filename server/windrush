@@ -798,6 +798,216 @@ def render_share(nodes, fmt):
     return ("\n".join(lines) + "\n").encode(), "text/yaml; charset=utf-8"
 
 
+# --------------------------------------------------------------------------
+# bench (v3.1): honest before/after speed verification.
+# Cold = new TCP(+TLS) connection each run; warm = reused connection.
+# Only measures; never changes config. Advice is printed, not applied.
+# --------------------------------------------------------------------------
+
+BENCH_DEFAULT_TARGETS = [
+    "https://www.gstatic.com/generate_204",
+    "https://www.google.com/generate_204",
+]
+
+
+def _pct(samples, q):
+    if not samples:
+        return None
+    s = sorted(samples)
+    idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+    return round(s[idx], 1)
+
+
+def _stats(samples):
+    ok = [x for x in samples if x is not None]
+    if not ok:
+        return {"n": 0, "p50": None, "p95": None, "min": None}
+    return {"n": len(ok), "p50": _pct(ok, 0.5), "p95": _pct(ok, 0.95),
+            "min": round(min(ok), 1)}
+
+
+def _bench_once(url, timeout, conn=None):
+    """One HTTP(S) GET. Returns (ttfb_ms, dns_ms, tcp_ms, tls_ms, conn)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    dns_ms = tcp_ms = tls_ms = None
+    t0 = time.monotonic()
+    if conn is None:
+        td = time.monotonic()
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        dns_ms = (time.monotonic() - td) * 1000
+        family, socktype, proto, _, sockaddr = infos[0]
+        raw = socket.socket(family, socktype, proto)
+        raw.settimeout(timeout)
+        tt = time.monotonic()
+        raw.connect(sockaddr)
+        tcp_ms = (time.monotonic() - tt) * 1000
+        if parts.scheme == "https":
+            import ssl as _ssl
+            ts = time.monotonic()
+            raw = _ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+            tls_ms = (time.monotonic() - ts) * 1000
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout)
+        conn.sock = raw
+    conn.request("GET", path, headers={"User-Agent": "windrush-bench",
+                                       "Connection": "keep-alive"})
+    resp = conn.getresponse()
+    resp.read()
+    ttfb = (time.monotonic() - t0) * 1000
+    return ttfb, dns_ms, tcp_ms, tls_ms, conn
+
+
+def bench_target(url, runs, timeout):
+    cold, warm, dns, tcp, tls = [], [], [], [], []
+    errors = 0
+    conn = None
+    for i in range(runs):
+        try:
+            ttfb, d, t, s, conn = _bench_once(url, timeout, conn=None)
+            cold.append(ttfb)
+            if d is not None:
+                dns.append(d)
+            if t is not None:
+                tcp.append(t)
+            if s is not None:
+                tls.append(s)
+        except Exception:  # noqa: BLE001
+            errors += 1
+            conn = None
+            continue
+        # warm: reuse the same connection immediately
+        try:
+            ttfb, _, _, _, conn = _bench_once(url, timeout, conn=conn)
+            warm.append(ttfb)
+        except Exception:  # noqa: BLE001
+            errors += 1
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                conn = None
+    return {
+        "url": url,
+        "cold_ttfb_ms": _stats(cold),
+        "warm_ttfb_ms": _stats(warm),
+        "dns_ms": _stats(dns),
+        "tcp_ms": _stats(tcp),
+        "tls_ms": _stats(tls),
+        "errors": errors,
+        "runs": runs,
+    }
+
+
+def bench_advice(report):
+    """Rule-based advice from a bench report. Pure function, unit-testable."""
+    advice = []
+    for t in report.get("targets", []):
+        dns = (t.get("dns_ms") or {}).get("p50")
+        if dns is not None and dns > 40:
+            advice.append(f"DNS 解析 p50={dns}ms 偏慢：启用本地 DNS 缓存或换就近 DoH 上游")
+        cold = (t.get("cold_ttfb_ms") or {}).get("p50")
+        warm = (t.get("warm_ttfb_ms") or {}).get("p50")
+        if cold and warm and warm < cold * 0.6:
+            advice.append("热连接明显快于冷连接：连接复用收益大，保持 mux/保活开启，"
+                          "内核 tcp_slow_start_after_idle=0")
+        if t.get("errors", 0) >= max(2, t.get("runs", 5) // 2):
+            advice.append(f"{t.get('url')} 多次失败：链路丢包/阻断嫌疑，高丢包考虑关 mux "
+                          "(--client-mux off) 或换 Hysteria2(UDP)")
+    loss = report.get("udp_loss_pct")
+    if loss is not None and loss > 2:
+        advice.append(f"UDP 丢包 {loss}% > 2%：建议 Hysteria2 并关闭 TCP mux 防队头阻塞")
+    return advice
+
+
+def bench_compare(before, after):
+    """Compare two bench reports; honest verdict incl. negative optimization."""
+    rows = []
+    verdict = "insufficient_data"
+    for bt in before.get("targets", []):
+        at = next((x for x in after.get("targets", []) if x.get("url") == bt.get("url")), None)
+        if not at:
+            continue
+        b = (bt.get("cold_ttfb_ms") or {}).get("p50")
+        a = (at.get("cold_ttfb_ms") or {}).get("p50")
+        if b and a:
+            delta_pct = round((b - a) / b * 100, 1)
+            rows.append({"url": bt["url"], "before_p50_ms": b,
+                         "after_p50_ms": a, "improvement_pct": delta_pct})
+    if rows:
+        avg = sum(r["improvement_pct"] for r in rows) / len(rows)
+        if avg >= 5:
+            verdict = "faster"
+        elif avg <= -5:
+            verdict = "slower_negative_optimization"
+        else:
+            verdict = "no_significant_change"
+    return {"rows": rows, "verdict": verdict}
+
+
+def cmd_bench(args):
+    if args.runs < 1 or args.runs > 50:
+        print("[ERR] --runs must be 1..50", file=sys.stderr)
+        return EXIT_USAGE
+    targets = args.target or list(BENCH_DEFAULT_TARGETS)
+    report = {
+        "schema_version": "3.1",
+        "kind": "windrush-bench",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "runs": args.runs,
+        "targets": [bench_target(u, args.runs, args.timeout) for u in targets],
+    }
+    report["advice"] = bench_advice(report)
+    comparison = None
+    if args.compare:
+        try:
+            before = load_json(args.compare)
+        except (OSError, ValueError) as e:
+            print(f"[ERR] cannot read --compare file: {type(e).__name__}", file=sys.stderr)
+            return EXIT_USAGE
+        comparison = bench_compare(before, report)
+        report["comparison"] = comparison
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print("── WindRush bench（冷=新连接 热=复用连接，p50/p95 ms）──")
+        for t in report["targets"]:
+            c, w = t["cold_ttfb_ms"], t["warm_ttfb_ms"]
+            print(f"  {t['url']}")
+            print(f"    冷 TTFB p50={c['p50']} p95={c['p95']} | 热 TTFB p50={w['p50']} "
+                  f"p95={w['p95']} | DNS p50={t['dns_ms']['p50']} TCP p50={t['tcp_ms']['p50']} "
+                  f"TLS p50={t['tls_ms']['p50']} | 失败 {t['errors']}")
+        for a in report["advice"]:
+            print(f"  [建议] {a}")
+        if comparison:
+            for r in comparison["rows"]:
+                print(f"  对比 {r['url']}: {r['before_p50_ms']}ms -> {r['after_p50_ms']}ms "
+                      f"({r['improvement_pct']:+}%)")
+            v = comparison["verdict"]
+            if v == "faster":
+                print("  结论: 检测到有效提速（冷 TTFB p50 改善 ≥5%）")
+            elif v == "slower_negative_optimization":
+                print("  结论: 未检测到有效提速，存在叠加负优化，建议保持原链路或回退")
+            elif v == "no_significant_change":
+                print("  结论: 无显著变化（改善 <5% 在噪声范围内），别为加速而加速")
+            else:
+                print("  结论: 数据不足，无法判定")
+        print("  注: 单次对比仅代表当前时段；晚高峰拥塞与物理延迟上限会影响结果。")
+        if args.save:
+            print(f"  已保存基线: {args.save}（部署后用 --compare {args.save} 对比）")
+    ok = any(t["cold_ttfb_ms"]["n"] > 0 for t in report["targets"])
+    return EXIT_OK if ok else EXIT_UNHEALTHY
+
+
 def cmd_share(args):
     if args.ttl <= 0:
         print("[ERR] --ttl must be > 0", file=sys.stderr)
@@ -943,8 +1153,8 @@ def cmd_share(args):
 # --------------------------------------------------------------------------
 
 def main(argv=None):
-    p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share")
-    p.add_argument("--version", action="version", version="windrush 3.0.0")
+    p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share / bench")
+    p.add_argument("--version", action="version", version="windrush 3.1.0")
     sub = p.add_subparsers(dest="cmd")
 
     ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")
@@ -972,6 +1182,16 @@ def main(argv=None):
     ph.add_argument("--no-qr", action="store_true")
     ph.add_argument("--conf-dir", default=conf_dir_default())
     ph.set_defaults(fn=cmd_share)
+
+    pb = sub.add_parser("bench", help="honest before/after TTFB verification (cold vs warm)")
+    pb.add_argument("--target", action="append", default=[],
+                    help="http(s) URL to measure; repeatable (default: generate_204 endpoints)")
+    pb.add_argument("--runs", type=int, default=5)
+    pb.add_argument("--timeout", type=float, default=10)
+    pb.add_argument("--save", metavar="FILE", help="save this report as baseline JSON")
+    pb.add_argument("--compare", metavar="FILE", help="compare against a saved baseline JSON")
+    pb.add_argument("--json", action="store_true")
+    pb.set_defaults(fn=cmd_bench)
 
     args = p.parse_args(argv)
     if not getattr(args, "fn", None):

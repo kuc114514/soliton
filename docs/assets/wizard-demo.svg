@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="426" viewBox="0 0 980 426">
+<style>
+  .bg { fill: #0d1117; }
+  .title { fill: #f0b429; font: bold 20px sans-serif; }
+  .mono { fill: #e6edf3; font: 16px ui-monospace, Menlo, Consolas, monospace; white-space: pre; }
+</style>
+<rect class="bg" width="980" height="426" rx="14"/>
+<text x="28" y="40" class="title">风驰 WindRush v3.1 接入向导（演示数据）</text>
+<text x="28" y="78" class="mono">$ curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash</text>
+<text x="28" y="104" class="mono">── WindRush v3.1 只读环境探测（零凭据读取） ──</text>
+<text x="28" y="130" class="mono">  主机角色  : vps</text>
+<text x="28" y="156" class="mono">  内核能力  : 6.1.0 | virt=kvm | sysctl=True | BBR=True | fq=True</text>
+<text x="28" y="182" class="mono">  网络栈    : IPv4=True IPv6=False MTU=1500 WARP=False</text>
+<text x="28" y="208" class="mono">  已有面板  : 无</text>
+<text x="28" y="234" class="mono">  已有节点  : 无（干净主机）</text>
+<text x="28" y="260" class="mono">模式: 1) 自动推荐 / 直连加速 auto (默认)  2) direct  3) relay  4) egress</text>
+<text x="28" y="286" class="mono">选择 [1]: </text>
+<text x="28" y="312" class="mono">[PLAN] 场景=[S1-A] 空白机直连新建 | 原配置修改=绝不修改</text>
+<text x="28" y="338" class="mono">[OK] 内核调优已生效: cc=bbr qdisc=fq</text>
+<text x="28" y="364" class="mono">[OK] 全客户端配置已生成: FlClash/Verge/Mihomo/sing-box/Surge/...</text>
+<text x="28" y="390" class="mono">体检: windrush status   自测提速: windrush bench</text>
+</svg>

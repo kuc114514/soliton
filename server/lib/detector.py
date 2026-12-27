@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WindRush v3.0.0 read-only environment & existing-node detector.
+"""WindRush v3.1.0 read-only environment & existing-node detector.
 
 Design invariants (zero-leakage, read-only):
   1. Never modifies any file, never restarts any service, never sends network
@@ -46,6 +46,9 @@ PANEL_PATTERNS = {
     "s-ui": ("s-ui",),
     "marzban": ("marzban",),
     "hiddify": ("hiddify",),
+    "v2ray-agent": ("v2ray-agent",),
+    "baota": ("bt-panel", "baota"),
+    "1panel": ("1panel",),
 }
 
 # Flags whose next argument may hold an inline secret on the command line.
@@ -97,7 +100,12 @@ def _match_panels(text):
         found.append("3x-ui")
     elif re.search(r"(?:^|[^a-z0-9])x-ui(?:$|[^a-z0-9])", low):
         found.append("x-ui")
-    for panel in ("s-ui", "marzban", "hiddify"):
+    for panel in ("s-ui", "marzban", "hiddify", "v2ray-agent", "1panel"):
+        if re.search(rf"(?:^|[^a-z0-9]){re.escape(panel)}(?:$|[^a-z0-9])", low):
+            found.append(panel)
+    if re.search(r"(?:^|[^a-z0-9])(bt-panel|baota)(?:$|[^a-z0-9])", low):
+        found.append("baota")
+    for panel in ():
         if re.search(rf"(?:^|[^a-z0-9]){re.escape(panel)}(?:$|[^a-z0-9])", low):
             found.append(panel)
     return found
@@ -650,6 +658,7 @@ def probe_kernel_and_network(fixture=None):
         has_tproxy_or_tun = bool(hi.get("has_tproxy_or_tun", False))
         rfc1918_only = bool(hi.get("rfc1918_only", False))
         explicit_role = hi.get("host_role")
+        has_warp = bool(hi.get("has_warp", False))
     else:
         kernel = platform.release()
         if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
@@ -700,6 +709,12 @@ def probe_kernel_and_network(fixture=None):
             if mtu_m:
                 mtu = int(mtu_m.group(1))
         explicit_role = None
+        has_warp = bool(
+            os.path.exists("/sys/class/net/warp")
+            or os.path.exists("/sys/class/net/wgcf")
+            or shutil.which("warp-cli")
+            or shutil.which("wireproxy")
+        )
 
     if explicit_role in ("vps", "router", "restricted_container"):
         host_role = explicit_role
@@ -723,6 +738,7 @@ def probe_kernel_and_network(fixture=None):
         "mtu": mtu,
         "is_openwrt": is_openwrt,
         "has_tproxy_or_tun": has_tproxy_or_tun,
+        "has_warp": has_warp,
     }
 
 
@@ -813,7 +829,7 @@ def detect_environment(fixture=None):
         network_caps["has_tproxy_or_tun"] = True
 
     profile = {
-        "schema_version": "3.0",
+        "schema_version": "3.1",
         "host_role": host_role,
         "kernel_caps": kernel_caps,
         "network_caps": network_caps,
@@ -836,12 +852,12 @@ def format_summary(profile):
     occ = profile.get("occupied_ports", {})
 
     lines = [
-        "── WindRush v3.0 只读环境探测（零凭据读取） ──",
+        "── WindRush v3.1 只读环境探测（零凭据读取） ──",
         f"  主机角色  : {profile.get('host_role', 'vps')}",
         f"  内核能力  : {kc.get('kernel', '?')} | virt={kc.get('virt', '?')} | "
         f"sysctl={kc.get('can_sysctl')} | BBR={kc.get('has_bbr')} | fq={kc.get('has_fq')} | RAM={kc.get('ram_mb', 0)}MB",
         f"  网络栈    : IPv4={nc.get('ipv4')} IPv6={nc.get('ipv6')} MTU={nc.get('mtu', 1500)} "
-        f"OpenWrt={nc.get('is_openwrt', False)}",
+        f"OpenWrt={nc.get('is_openwrt', False)} WARP={nc.get('has_warp', False)}",
         f"  已有面板  : {', '.join(panels) if panels else '无'}",
     ]
     if nodes:
@@ -863,7 +879,7 @@ def format_summary(profile):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="WindRush v3.0 read-only environment & existing-node detector (zero credential leakage)"
+        description="WindRush v3.1 read-only environment & existing-node detector (zero credential leakage)"
     )
     ap.add_argument("--json", action="store_true", dest="as_json", help="output sanitized JSON profile")
     ap.add_argument("--detect-only", action="store_true", help="read-only inspection mode (always read-only)")

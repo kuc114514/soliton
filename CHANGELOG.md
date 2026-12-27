@@ -3,6 +3,16 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.1.0 — 真实提速验证版
+
+agy 设计、Muse 落地。向后兼容 v3.0.0 全部参数；实验项仍默认关。
+
+- 新增 `windrush bench`：冷连接（新 TCP+TLS）/热连接（复用）TTFB 分开统计，DNS/TCP/TLS 分段耗时，p50/p95，`--target/--runs/--timeout/--json`；`--save before.json` 存基线、`--compare before.json` 前后对比。诚实判定：改善 ≥5% 有效提速，<5% 无显著变化，变慢明确提示叠加负优化建议保持原链路或回退。建议引擎只打印命令建议（DNS>40ms 建议缓存、热连接显著快建议保活、多次失败建议关 mux/换 Hy2），不自动改配置。
+- 探测扩展：面板新增 v2ray-agent、宝塔（bt-panel）、1Panel 只读识别；网络能力新增 `has_warp`（WARP/wgcf/wireproxy 出口探测，防重复套娃）；detector schema 升 3.1（仅新增字段）。零凭据原则不变。
+- 易用性：`--yes/-y` 非交互（无模式时 auto 直连优先，planner 推荐+安全默认，永不提问）；`--config profile.json` 加载脱敏配置、`--save-config profile.json` 保存（mode/端口/协议/分流/mux 等，绝不存密码），迁移一键复用。
+- 文档截图：`scripts/gen_docs_assets.py` 脚本化生成脱敏 SVG（向导/bench 对比/架构，RFC 5737 示例 IP），`--check` 脱敏校验入测试；README 嵌入三图并补 v3.0.0/v3.1.0 路线图。
+- 测试矩阵新增 bench/探测扩展/--yes--config/文档资产项。
+
 ## v3.0.0 — 全覆盖版（直连优先）
 
 - 优先级：直连加速 > 中转提速 > 指定IP/住宅出口；`get.sh`/向导默认 `--mode auto` 直连优先。

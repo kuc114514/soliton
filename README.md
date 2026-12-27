@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本覆盖所有用户：**直连加速（优先）/ 中转提速 / 指定IP·住宅出口 / 软路由 / 纯内核调优**，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.0.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.1.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -19,7 +19,13 @@
 
 ---
 
-> **v3.0.0 全覆盖版已发布**：优先级 **直连加速 > 中转提速 > 指定IP/住宅出口**。启动先只读探测 VPS 已有节点/协议/端口/面板（xray/sing-box/ss/vless/reality/hy2/trojan、3x-ui 等，凭据字段绝不读取输出），空白机一键直连新建，已有现代节点只加内核底座不重复造轮子，已有传统节点并行新端口升级、原配置零修改，软路由不启公网服务端。`--detect-only` 只体检，`--mode auto`（默认）场景自适应，`--mode egress --egress-mode split|global` 住宅分流/全局。v2 实验出口仍默认关。详见 [CHANGELOG](CHANGELOG.md)。
+![接入向导演示](docs/assets/wizard-demo.svg)
+
+![架构](docs/assets/architecture.svg)
+
+> **v3.1.0 真实提速验证版已发布**：新增 `windrush bench` 前后对比自测（冷/热 TTFB、DNS/TCP/TLS 分段、p50/p95、`--save/--compare`，改善 <5% 诚实提示无显著变化、变慢提示叠加负优化建议回退）；探测扩展 v2ray-agent/宝塔/1Panel/WARP 出口；`--yes` 非交互 + `--config/--save-config` 脱敏配置复用；README 向导/bench/架构 SVG 截图脚本化生成。详见 [CHANGELOG](CHANGELOG.md)。
+
+> **v3.0.0 全覆盖版**：优先级 **直连加速 > 中转提速 > 指定IP/住宅出口**。启动先只读探测 VPS 已有节点/协议/端口/面板（xray/sing-box/ss/vless/reality/hy2/trojan、3x-ui 等，凭据字段绝不读取输出），空白机一键直连新建，已有现代节点只加内核底座不重复造轮子，已有传统节点并行新端口升级、原配置零修改，软路由不启公网服务端。`--detect-only` 只体检，`--mode auto`（默认）场景自适应，`--mode egress --egress-mode split|global` 住宅分流/全局。v2 实验出口仍默认关。详见 [CHANGELOG](CHANGELOG.md)。
 
 > **v2.0.1 实测纠偏（v3 继承）**：（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 50。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -244,6 +250,22 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 - **SRS 分流 + DNS 冷启动**（`--srs-routing on`，默认关）：sing-box 客户端生成 `route.rule_set`（geosite-cn/geoip-cn 远程 SRS，国内直连、其余走风驰优选组）+ `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google`，可改成你自己的解析器；国内域名走本地 DNS）。国内流量不再绕道 VPS、DNS 不再冷启动等解析。需 sing-box ≥ 1.12 的 dns 格式；规则集经代理下载（`download_detour`），首次启动需能连上代理。mihomo 文件内附 GEOSITE/GEOIP 规则片段（注释形式，取消注释合并进主配置，需备 geodata），不直接覆盖你现有 rules。FlClash/Verge 覆写脚本不注入分流（保持只管节点）。
 - **高丢包关 mux**：mux 复用一条 TCP 承载所有流，丢一个包整条连接队头阻塞。高丢包线路 `--client-mux off`（客户端 smux/multiplex 关闭）+ `--remote-mux off`（链式段同样关），每请求独立连接、互不拖累；低丢包线路保持开，握手复用收益更大。
 
+## 自测是否真提速（v3.1 bench）
+
+部署前存基线，部署后对比，别凭感觉：
+
+```bash
+windrush bench --save before.json      # 部署前
+windrush bench --compare before.json   # 部署后：冷/热 TTFB、DNS/TCP/TLS 分段、p50/p95
+windrush bench --runs 10 --json        # 机器可读
+```
+
+改善 ≥5% 才判有效提速；<5% 诚实提示无显著变化；变慢提示叠加负优化、建议保持原链路或回退。建议引擎只给命令建议（DNS 慢/高丢包关 mux/复用收益大保活），不自动改配置。单次对比仅代表当前时段。
+
+![bench 对比演示](docs/assets/bench-compare.svg)
+
+非交互部署与配置复用：`bash server/install.sh --yes`（planner 推荐+安全默认，不提问）；`--save-config profile.json` 保存脱敏参数（不含密码），迁移时 `--config profile.json --yes` 一键复用。
+
 ## 升级与回滚
 
 ```bash
@@ -260,6 +282,8 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
 - [x] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出、status UDP/Reality 检查
 - [x] **v2.0.0** 提速定版：Hy2 brutal 带宽标定 + UDP 端口跳跃（REDIRECT 脚本可回滚）、SRS 规则集分流 + fakeip DNS、高丢包关客户端 mux；全部默认保持 v1.3 行为
+- [x] **v3.0.0** 全覆盖版：直连>中转>指定IP、只读探测已有节点/面板（零凭据）、场景决策无损并行、`--detect-only`/`--mode auto|egress|router`
+- [x] **v3.1.0** 真实提速验证：`windrush bench` 冷/热 TTFB 前后对比+诚实负优化提示、探测扩展（v2ray-agent/宝塔/1Panel/WARP）、`--yes` 非交互+脱敏配置复用、脚本化 SVG 文档截图
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
 
 ## FAQ

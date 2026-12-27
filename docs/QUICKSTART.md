@@ -121,3 +121,14 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 | Hy2 开了 brutal 反而变慢 | 带宽填虚高了：改填真实带宽 80–90%，或去掉 `--hy2-*-mbps` 走 BBR 自动 |
 | 端口跳跃不生效 | 查安全组是否放行整个 UDP 段；无 root 安装时手动 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；重启后需重跑 apply |
 | 高丢包时网页卡死 | 重装加 `--client-mux off --remote-mux off`，或切 Hy2 节点 |
+
+
+## v3.1 自测与非交互
+
+```bash
+windrush bench --save before.json      # 部署前基线
+windrush bench --compare before.json   # 部署后对比（诚实判定，变慢会提示回退）
+bash server/install.sh --yes           # 非交互：planner 推荐 + 安全默认
+bash server/install.sh --yes --save-config profile.json   # 保存脱敏配置
+bash server/install.sh --config profile.json --yes        # 迁移复用
+```

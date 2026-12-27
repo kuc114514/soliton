@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v3.0: modular orchestrator (direct-first, read-only detect, non-destructive)
+# 风驰 WindRush installer v3.1: modular orchestrator (direct-first, read-only detect, non-destructive)
 #   L0 detect -> L0.5 planner -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
 # Modes: auto (direct-first) | direct | relay | egress | router | kernel-only
 set -euo pipefail
@@ -48,7 +48,7 @@ EXPERIMENTAL_V2_EGRESS="${WINDRUSH_EXPERIMENTAL_V2_EGRESS:-0}"
 FIXTURE_FILE="${WINDRUSH_FIXTURE:-}"
 DETECT_ONLY=0; DETECT_JSON=0
 PLAN_SCENARIO=""
-DRY_RUN=0; INTERACTIVE=0; KEEP=0
+DRY_RUN=0; INTERACTIVE=0; KEEP=0; ASSUME_YES=0; PROFILE_FILE=""; SAVE_PROFILE=""
 
 usage() {
   cat <<EOF
@@ -106,6 +106,11 @@ Usage: bash server/install.sh [--mode auto|direct|relay|egress|router|kernel-onl
                          off avoids one lost packet stalling every multiplexed
                          stream (head-of-line blocking); pair with --remote-mux off
   --interactive          wizard (environment summary + 2-3 questions)
+  --yes, -y              non-interactive: planner recommendation + safe defaults
+                         (no mode given = auto direct-first; never prompts)
+  --config FILE          load desensitized profile.json (mode/port/count/protocols/
+                         egress/mux/srs; passwords are never stored in profiles)
+  --save-config FILE     save desensitized profile.json for reuse/migration
   --keep-credentials     reuse existing passwords (upgrade)
   --dry-run              generate into --out-dir only, touch nothing
   --out-dir DIR          dry-run output dir (default ./out)
@@ -156,12 +161,39 @@ while [ $# -gt 0 ]; do
     --client-mux) CLIENT_MUX="$2"; shift 2;;
     --out-dir) OUT_DIR="$2"; shift 2;;
     --interactive) INTERACTIVE=1; shift;;
+    --yes|-y) ASSUME_YES=1; INTERACTIVE=0; shift;;
+    --config) PROFILE_FILE="$2"; shift 2;;
+    --save-config) SAVE_PROFILE="$2"; shift 2;;
     --keep-credentials) KEEP=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     -h|--help) usage; exit 0;;
     *) echo "unknown arg: $1"; usage; exit 1;;
   esac
 done
+
+if [ -n "$PROFILE_FILE" ]; then
+  [ -f "$PROFILE_FILE" ] || { echo "[ERR] --config not found: $PROFILE_FILE"; exit 1; }
+  _prof_exports="$(python3 - "$PROFILE_FILE" <<'PYEOF'
+import json, shlex, sys
+allowed = {"mode":"MODE","base_port":"BASE_PORT","count":"COUNT","protocols":"PROTOCOLS",
+  "egress_mode":"EGRESS_MODE","client_mux":"CLIENT_MUX","srs_routing":"SRS_ROUTING",
+  "reality_port":"REALITY_PORT","hy2_port":"HY2_PORT","probe_port":"PROBE_PORT"}
+try:
+    prof = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as e:
+    print(f"echo '[ERR] bad profile json: {type(e).__name__}'; exit 1"); sys.exit(0)
+for k, var in allowed.items():
+    if k in prof and prof[k] not in (None, ""):
+        print(f"{var}={shlex.quote(str(prof[k]))}")
+if "mode" in prof:
+    print("MODE_EXPLICIT=1")
+PYEOF
+)"
+  eval "$_prof_exports"
+fi
+if [ "$ASSUME_YES" = "1" ] && [ "$MODE_EXPLICIT" != "1" ]; then
+  MODE="auto"; MODE_EXPLICIT=1
+fi
 
 case "$MODE" in auto|relay|direct|egress|router|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;; esac
 case "$EGRESS_MODE" in split|global) ;; *) echo "bad egress-mode: $EGRESS_MODE (split|global)"; exit 1;; esac
@@ -245,6 +277,20 @@ fi
 
 [ -z "$COUNT" ] && { [ "$MODE" = "relay" ] && COUNT=8 || COUNT=1; }
 [ -z "$PROBE_PORT" ] && { [ "$MODE" = "relay" ] && PROBE_PORT=18080 || PROBE_PORT=0; }
+if [ -n "$SAVE_PROFILE" ]; then
+  python3 - "$SAVE_PROFILE" "$MODE" "$BASE_PORT" "$COUNT" "$PROTOCOLS" "$EGRESS_MODE" "$CLIENT_MUX" "$SRS_ROUTING" "$REALITY_PORT" "$HY2_PORT" "$PROBE_PORT" <<'PYEOF'
+import json, sys
+keys = ["mode","base_port","count","protocols","egress_mode","client_mux",
+        "srs_routing","reality_port","hy2_port","probe_port"]
+prof = dict(zip(keys, sys.argv[2:]))
+for k in ("base_port","count","reality_port","hy2_port","probe_port"):
+    prof[k] = int(prof[k])
+prof["_note"] = "WindRush desensitized profile: no credentials, safe to copy for migration"
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(prof, f, ensure_ascii=False, indent=2)
+PYEOF
+  echo "[OK] 脱敏配置已保存: $SAVE_PROFILE（不含密码，迁移复用: --config $SAVE_PROFILE --yes）"
+fi
 
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/detect.sh"
