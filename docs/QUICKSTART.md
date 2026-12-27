@@ -1,5 +1,7 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
+> 适用于风驰 WindRush v1.1.0：全环境自适应 + 全客户端一次生成。
+
 ## 你需要什么
 
 - 一台自己的 VPS（任意 Linux 发行版；root 最佳，无 root/OpenVZ/LXC 也能装，自动降级）
@@ -12,6 +14,7 @@ SSH 登录 VPS，粘贴执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
+# 无 root: curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
 ```
 
 启动先打印环境体检单，向导只问 2~3 个问题（直接回车用默认）：
@@ -51,6 +54,7 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 - relay 模式：前置组选「⚡ 前置自动优选(到VPS)」，业务节点选「⚡ 风驰落地」（或回环出口节点）。
 - direct 模式：直接选「⚡ 风驰落地」。
 - 打开网页/API 对话感受首包速度，或在客户端里对节点测延迟，与原节点对比。
+- 量化对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`。
 
 ## 常见问题
 
