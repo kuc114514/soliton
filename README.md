@@ -8,10 +8,10 @@
 不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v1.0.0-brightgreen.svg)](CHANGELOG.md)
-[![OS: Debian/Ubuntu](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu-orange.svg)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-v1.1.0-brightgreen.svg)](CHANGELOG.md)
+[![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20h2mux-purple.svg)](#核心原理)
-[![Clients: FlClash / Clash Verge](https://img.shields.io/badge/Clients-FlClash%20%7C%20Clash%20Verge-brightgreen.svg)](#2-客户端接入复制粘贴)
+[![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
 
 [适用场景](#适用场景) · [核心原理](#核心原理) · [架构拓扑](#架构拓扑) · [实测数据](#自测数据对比) · [快速开始](#快速开始) · [接入向导](docs/QUICKSTART.md) · [版本与升级](docs/VERSIONING.md) · [路线图](#路线图) · [FAQ](#faq)
 
@@ -83,13 +83,19 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 服务端一条命令（Debian/Ubuntu，root）
+### 1. 服务端一条命令（全 Linux 发行版，root / 非 root 均可）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
 ```
 
-交互向导会问你模式（中转/直连/仅内核）、端口、入口数量，其余全自动：备份 → 内核调优 → 装 sing-box → 生成密码 → 起服务 → **生成填好 IP 和密码的客户端覆写脚本**。
+启动先打印环境体检单（发行版/虚拟化/内核 BBR/Init/权限/IPv4-IPv6/NAT），向导只问 2~3 个问题，其余全自动：备份 → 内核调优（无权限自动降级不中断）→ 装 sing-box → 生成密码 → 起服务（systemd/OpenRC/用户态）→ **一次生成全部客户端配置**。OpenVZ/LXC/容器/老内核/无 root/IPv6-only/NAT 端口映射均自适应。
+
+非 root 用户态安装（跳过内核调优，应用层加速照常）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
+```
 
 非交互（脚本化部署）：
 
@@ -115,19 +121,36 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--probe-port` / `WINDRUSH_PROBE_PORT` | relay:18080 / direct:0 | 204 探针端口，0 关闭 |
 | `--public-ip` / `WINDRUSH_PUBLIC_IP` | 自动探测 | 写进客户端脚本的 VPS 地址 |
 | `--interactive` | — | 交互向导 |
+| `--target-proto` / `WINDRUSH_TARGET_PROTO` | `ss` | 回环出口协议 `ss`/`socks`/`http`（住宅 SOCKS5 出口选 socks） |
+| `--probe-path` / `WINDRUSH_PROBE_PATH` | 随机 `/p/xxxx` | 探针路径防扫描（升级保留旧路径不破坏旧客户端） |
+| `--public-host` / `--public-port` | 自动探测 | NAT 映射时客户端写入的对外地址/端口 |
+| `--no-udp` | — | UDP 不通/QoS 网络：客户端写 `udp: false` |
+| `--clients` | `all` | 只生成指定客户端配置 |
 | `--dry-run` | — | 只在 `./out/` 生成样本，不改系统 |
 
 </details>
 
-安装产物在 `/etc/windrush/`：`credentials.txt`（凭据，600，**勿外发**）、`client/flclash-override.js` 与 `client/clash-verge-override.js`（已填好，可直接导入）。
+安装产物在 `/etc/windrush/`（非 root 在 `~/.config/windrush/`）：`credentials.txt` + `nodes.json`（凭据，600，**勿外发**）、`client/` 下全套客户端配置（已填好地址密码）。
 
 ### 2. 客户端接入（复制粘贴）
 
-1. 把服务端生成的 `client/flclash-override.js` 内容复制到 **FlClash → 配置 → 覆写脚本**（Clash Verge 用对应文件，需开启链式代理支持）。
-2. relay 模式：前置组选「⚡ 前置自动优选(到VPS)」，节点选「⚡ 风驰落地」。
-3. direct 模式：直接选「⚡ 风驰落地」。
+不用问你用什么客户端——安装完 `client/` 里全套都有，拿对应文件即可：
 
-手动改模板也可以：`client/` 下模板顶部配置区改 `MODE` / `VPS` / `NODES` 三处即可。详细图文见 [接入向导](docs/QUICKSTART.md)。
+| 客户端 | 文件 | h2mux | relay 链式 |
+|---|---|---|---|
+| FlClash | `flclash-override.js` | ✅ | ✅ dialer-proxy + 204 优选 |
+| Clash Verge Rev | `clash-verge-override.js` | ✅ | ✅ 同上 |
+| Mihomo / Clash Meta / Stash / OpenWrt(OpenClash/Nikki) | `mihomo-proxies.yaml` | ✅ | ✅ |
+| sing-box / Nekoray / NekoBox / SFA / SFI / Karing / HomeProxy | `sing-box-client.json` | ✅ | ✅ detour |
+| Surge 5+ | `surge.conf` | ❌ 不支持 | ✅ underlying-proxy |
+| Shadowrocket / v2rayN | `uris.txt` / `shadowrocket.conf` | ❌ | 手动设转发 |
+| Loon | `loon.conf` | ❌ | 策略组 |
+| Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说，v2.0 兼容入口 |
+| 通用订阅 | `sub-base64.txt` | 视客户端 | 节点列表 |
+
+FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，relay 模式前置组选「⚡ 前置自动优选(到VPS)」，节点选「⚡ 风驰落地」；direct 直接选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
+
+测速对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`（直连 vs 代理 TTFB 中位数）。
 
 ## 升级与回滚
 
@@ -141,9 +164,9 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 ## 路线图
 
 - [x] **v1.0.0** 内核调优 + SS2022/h2mux + 204 探针 + 三模式 + 一键接入 + 客户端脚本自动生成
-- [ ] **v1.1** TTFB 对比测速脚本 `scripts/bench.sh`、探针随机路径防扫描、SOCKS5/HTTP 回环出站
-- [ ] **v1.2** 自动优选增强（多入口健康检查）、监控面板（连接数/RTT 曲线）
-- [ ] **v2.0** 弱网直连增强（可选 Hysteria2/TUIC 入口）、Mihomo/Surge/Shadowrocket 片段生成
+- [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针随机路径+双栈、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
+- [ ] **v1.2.0** 多拓扑 + 可观测：远程链式出站、多落地、`windrush status` 体检、一次性 token 临时订阅扫码导入、多入口健康检查
+- [ ] **v2.0.0** 多协议引擎：Reality/Hysteria2/TUIC/Trojan 同机共存、证书自动化、配置 schema v2 自动迁移
 
 ## FAQ
 

@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""WindRush L3: render all client configs from canonical nodes.json (stdlib only).
+
+Usage: gen_clients.py <nodes.json> <out_dir> [--clients all|flclash,verge,mihomo,singbox,surge,shadowrocket,loon,qx,uris,sub]
+"""
+import base64
+import json
+import os
+import sys
+import urllib.parse
+
+
+def fmt_host_url(host):
+    return f"[{host}]" if (":" in host and not host.startswith("[")) else host
+
+
+def ss_uri(host, node):
+    userinfo = base64.urlsafe_b64encode(
+        f"{node['method']}:{node['password']}".encode()
+    ).decode().rstrip("=")
+    tag = urllib.parse.quote(node["name"], safe="")
+    return f"ss://{userinfo}@{fmt_host_url(host)}:{node['port']}#{tag}"
+
+
+def render_clash_js(meta, is_verge):
+    probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+    nodes_js = ",\n".join(
+        '  { name: %s, port: %d, password: %s }'
+        % (json.dumps(n["name"], ensure_ascii=False), n["port"], json.dumps(n["password"]))
+        for n in meta["nodes"]
+    )
+    sig = "function main(config, profileName) {" if is_verge else "const main = (config) => {"
+    udp_js = "true" if meta["udp"] else "false"
+    return f"""// ===== 风驰 WindRush v{meta['version']} 配置区 =====
+var MODE = {json.dumps(meta['mode'])};
+var VPS = {json.dumps(meta['host'])};
+var PROBE_URL = {json.dumps(probe_url)};
+var UDP = {udp_js};
+var NODES = [
+{nodes_js}
+];
+// =================================================
+
+{sig}
+  var names = NODES.map(function (n) {{ return n.name; }});
+  config["unified-delay"] = true;
+  config["tcp-concurrent"] = true;
+  config["keep-alive-interval"] = 15;
+  config["keep-alive-idle"] = 60;
+  config.proxies = config.proxies || [];
+  config["proxy-groups"] = config["proxy-groups"] || [];
+  var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
+  var nodes = NODES.map(function (n) {{
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, tfo: true, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true }} }};
+    if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
+    return p;
+  }});
+  config.proxies = nodes.concat(original);
+  if (MODE === "relay") {{
+    var transitNames = original.map(function (p) {{ return p.name; }});
+    var groups = [
+      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 25, proxies: transitNames }},
+      {{ name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }}
+    ];
+    config["proxy-groups"] = config["proxy-groups"].filter(function (g) {{
+      return g.name !== "✈️ 前置中转" && g.name !== "⚡ 前置自动优选(到VPS)";
+    }}).concat(groups);
+  }}
+  if (config["proxy-groups"].length > 0) {{
+    var first = config["proxy-groups"][0];
+    first.proxies = names.concat(first.proxies || []);
+  }}
+  return config;
+}};
+"""
+
+
+def render_mihomo_yaml(meta):
+    lines = [f"# WindRush v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies", "proxies:"]
+    udp_s = "true" if meta["udp"] else "false"
+    for n in meta["nodes"]:
+        lines.append(f"  - name: {json.dumps(n['name'], ensure_ascii=False)}")
+        lines.append("    type: ss")
+        lines.append(f"    server: {json.dumps(meta['host'])}")
+        lines.append(f"    port: {n['port']}")
+        lines.append(f"    cipher: {n['method']}")
+        lines.append(f"    password: {json.dumps(n['password'])}")
+        lines.append(f"    udp: {udp_s}")
+        lines.append("    tfo: true")
+        lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
+        if meta["mode"] == "relay":
+            lines.append('    dialer-proxy: "✈️ 前置中转"')
+    if meta["mode"] == "relay":
+        probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+        lines += [
+            "proxy-groups:",
+            '  - name: "⚡ 前置自动优选(到VPS)"',
+            "    type: url-test",
+            f"    url: {json.dumps(probe_url)}",
+            "    interval: 180",
+            "    tolerance: 25",
+            "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
+            '  - name: "✈️ 前置中转"',
+            "    type: select",
+            '    proxies: ["⚡ 前置自动优选(到VPS)"]',
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def render_singbox_client(meta):
+    outbounds = []
+    for n in meta["nodes"]:
+        ob = {
+            "type": "shadowsocks",
+            "tag": n["name"],
+            "server": meta["host"],
+            "server_port": n["port"],
+            "method": n["method"],
+            "password": n["password"],
+            "multiplex": {"enabled": True, "protocol": "h2mux", "max_connections": 4,
+                          "min_streams": 4, "padding": False},
+        }
+        if not meta["udp"]:
+            ob["network"] = "tcp"
+        if meta["mode"] == "relay":
+            ob["detour"] = "transit-select"
+        outbounds.append(ob)
+    doc = {
+        "_comment": f"WindRush v{meta['version']} sing-box/Nekoray/HomeProxy outbounds "
+                    "(relay mode: define your transit outbound with tag 'transit-select')",
+        "outbounds": outbounds,
+    }
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def render_surge(meta):
+    probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+    udp_s = "true" if meta["udp"] else "false"
+    lines = [
+        f"# WindRush v{meta['version']} Surge 5+ 片段（注：Surge 不支持 h2mux，仍享受内核调优与 204 真实 RTT 优选）",
+        "[Proxy]",
+    ]
+    for n in meta["nodes"]:
+        extra = ", underlying-proxy=✈️ 前置中转" if meta["mode"] == "relay" else ""
+        lines.append(
+            f"{n['name']} = ss, {meta['host']}, {n['port']}, encrypt-method={n['method']}, "
+            f"password={n['password']}, udp-relay={udp_s}, tfo=true{extra}"
+        )
+    if meta["mode"] == "relay":
+        lines += [
+            "",
+            "[Proxy Group]",
+            f"⚡ 前置自动优选(到VPS) = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=25",
+            "✈️ 前置中转 = select, ⚡ 前置自动优选(到VPS)",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def render_shadowrocket(meta, uris):
+    lines = [
+        f"# WindRush v{meta['version']} Shadowrocket（注：不支持 h2mux；relay 链式需在 App 内手动给节点设置转发）",
+        "# 逐条复制下面 ss:// 链接导入，或用 sub-base64.txt 订阅导入：",
+    ]
+    lines += uris
+    return "\n".join(lines) + "\n"
+
+
+def render_loon(meta):
+    udp_s = "true" if meta["udp"] else "false"
+    lines = [f"# WindRush v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）", "[Proxy]"]
+    for n in meta["nodes"]:
+        lines.append(
+            f"{n['name']} = Shadowsocks, {meta['host']}, {n['port']}, {n['method']}, "
+            f"\"{n['password']}\", udp={udp_s}, fast-open=true"
+        )
+    names = ", ".join(n["name"] for n in meta["nodes"])
+    lines += ["", "[Proxy Group]", f"⚡ 风驰 = select, {names}"]
+    return "\n".join(lines) + "\n"
+
+
+def render_qx(meta):
+    return (
+        f"# WindRush v{meta['version']} Quantumult X 说明\n"
+        "# [注意] Quantumult X 当前不支持 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 与 h2mux。\n"
+        "# 如需在 QX 上使用，请等待 v2.0.0 的 Trojan / SS-AEAD 兼容入口，或在 iOS 上改用 Shadowrocket / Surge / Stash / Sing-box。\n"
+    )
+
+
+ALL = {
+    "flclash": "flclash-override.js",
+    "verge": "clash-verge-override.js",
+    "mihomo": "mihomo-proxies.yaml",
+    "singbox": "sing-box-client.json",
+    "surge": "surge.conf",
+    "shadowrocket": "shadowrocket.conf",
+    "loon": "loon.conf",
+    "qx": "qx.conf",
+    "uris": "uris.txt",
+    "sub": "sub-base64.txt",
+}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--clients")]
+    clients = "all"
+    for a in sys.argv[1:]:
+        if a.startswith("--clients="):
+            clients = a.split("=", 1)[1]
+    if len(args) != 2:
+        sys.exit("usage: gen_clients.py <nodes.json> <out_dir> [--clients=all|flclash,verge,...]")
+    with open(args[0], encoding="utf-8") as f:
+        meta = json.load(f)
+    out_dir = args[1]
+    os.makedirs(out_dir, exist_ok=True)
+
+    uris = [ss_uri(meta["host"], n) for n in meta["nodes"]]
+    contents = {
+        "flclash": lambda: render_clash_js(meta, is_verge=False),
+        "verge": lambda: render_clash_js(meta, is_verge=True),
+        "mihomo": lambda: render_mihomo_yaml(meta),
+        "singbox": lambda: render_singbox_client(meta),
+        "surge": lambda: render_surge(meta),
+        "shadowrocket": lambda: render_shadowrocket(meta, uris),
+        "loon": lambda: render_loon(meta),
+        "qx": lambda: render_qx(meta),
+        "uris": lambda: "\n".join(uris) + "\n",
+        "sub": lambda: base64.b64encode(("\n".join(uris) + "\n").encode()).decode() + "\n",
+    }
+    wanted = list(ALL) if clients == "all" else [c.strip() for c in clients.split(",") if c.strip()]
+    for key in wanted:
+        if key not in ALL:
+            sys.exit(f"unknown client: {key} (choose from {','.join(ALL)})")
+        path = os.path.join(out_dir, ALL[key])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(contents[key]())
+        os.chmod(path, 0o600)
+    print("generated: " + ", ".join(ALL[k] for k in wanted))
+
+
+if __name__ == "__main__":
+    main()
