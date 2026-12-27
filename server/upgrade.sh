@@ -25,6 +25,7 @@ echo "upgrading: $OLD_VER -> $NEW_VER"
 # notably probe_path falls back to /generate_204 inside install.sh when --keep-credentials)
 mode=relay; base_port=9080; count=""; target_base=8080; target_proto=ss
 probe_port=""; probe_path=""; public_host=""; public_port=""; no_udp=0; remote_enabled=0
+protocols=""; reality_port=""; reality_sni=""; hy2_port=""; tls_cert=""; tls_key=""
 if [ -f "$CONF_DIR/config.env" ]; then
   # shellcheck disable=SC1091
   . "$CONF_DIR/config.env"
@@ -37,6 +38,13 @@ ARGS=(--mode "$mode" --port "$base_port" --target-base "$target_base" --target-p
 [ -n "$public_host" ] && ARGS+=(--public-host "$public_host")
 [ -n "$public_port" ] && ARGS+=(--public-port "$public_port")
 [ "$no_udp" = "1" ] && ARGS+=(--no-udp)
+# v1.3: restore protocol combo; reality keys / hy2 password+cert are kept via
+# --keep-credentials (credentials.txt + hy2-*.pem in the conf dir)
+[ -n "$protocols" ] && ARGS+=(--protocols "$protocols")
+[ -n "$reality_port" ] && ARGS+=(--reality-port "$reality_port")
+[ -n "$reality_sni" ] && ARGS+=(--reality-sni "$reality_sni")
+[ -n "$hy2_port" ] && ARGS+=(--hy2-port "$hy2_port")
+[ -n "$tls_cert" ] && [ -n "$tls_key" ] && ARGS+=(--tls-cert "$tls_cert" --tls-key "$tls_key")
 [ -n "${WINDRUSH_TARGET_PASSWORD:-}" ] && ARGS+=(--target-password "$WINDRUSH_TARGET_PASSWORD")
 
 if [ "$remote_enabled" = "1" ]; then

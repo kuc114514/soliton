@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """WindRush L3: render all client configs from canonical nodes.json (stdlib only).
 
-Accepts both v1.1 nodes.json (no schema_version/chain/endpoints) and v1.2
-(schema_version "1.2" with chain/endpoints). With multiple entry nodes,
-mihomo/sing-box outputs gain a url-test group over the entries.
+Accepts v1.1 nodes.json (no schema_version/chain/endpoints), v1.2
+(schema_version "1.2" with chain/endpoints) and v1.3 (schema_version "1.3"
+with protocols: ss2022 entries + optional VLESS-Reality / Hysteria2 nodes).
+With multiple entry nodes, mihomo/sing-box outputs gain a url-test group.
+Surge/Loon/QX fragments do not export Reality/Hysteria2 (noted in-file).
 
 Usage: gen_clients.py <nodes.json> <out_dir> [--clients all|flclash,verge,mihomo,singbox,surge,shadowrocket,loon,qx,uris,sub]
 """
@@ -29,6 +31,7 @@ def normalize(meta):
     meta.setdefault("udp", True)
     meta.setdefault("chain", {"enabled": False, "remotes": []})
     meta.setdefault("endpoints", [])
+    meta.setdefault("protocols", {})
     for n in meta.get("nodes", []):
         n.setdefault("method", "2022-blake3-aes-128-gcm")
     return meta
@@ -38,6 +41,67 @@ def probe_url(meta):
     if meta.get("probe_port"):
         return f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
     return "http://www.gstatic.com/generate_204"
+
+
+def reality_node(meta):
+    r = (meta.get("protocols") or {}).get("reality") or {}
+    return r if r.get("enabled") else None
+
+
+def hy2_node(meta):
+    h = (meta.get("protocols") or {}).get("hysteria2") or {}
+    return h if h.get("enabled") else None
+
+
+def all_names(meta):
+    names = [n["name"] for n in meta["nodes"]]
+    if reality_node(meta):
+        names.append(reality_node(meta)["name"])
+    if hy2_node(meta):
+        names.append(hy2_node(meta)["name"])
+    return names
+
+
+def extra_note(meta):
+    """Honest in-file note when a client fragment skips reality/hy2."""
+    skipped = [x["name"] for x in (reality_node(meta), hy2_node(meta)) if x]
+    if not skipped:
+        return ""
+    return ("# [注意] 本片段不导出 " + " / ".join(skipped) +
+            "（该客户端的 Reality/Hysteria2 支持因版本而异，为避免生成不可用配置而明说跳过；"
+            "请改用 mihomo-proxies.yaml / sing-box-client.json / uris.txt 导入这两个节点）\n")
+
+
+def reality_uri(host, r):
+    q = urllib.parse.urlencode({
+        "encryption": "none", "flow": r.get("flow", "xtls-rprx-vision"),
+        "security": "reality", "sni": r["server_name"],
+        "fp": r.get("fingerprint", "chrome"), "pbk": r["public_key"],
+        "sid": r["short_id"], "type": "tcp",
+    })
+    return (f"vless://{r['uuid']}@{fmt_host_url(host)}:{r['port']}?{q}"
+            f"#{urllib.parse.quote(r['name'], safe='')}")
+
+
+def hy2_uri(host, h):
+    params = {"sni": h["server_name"]}
+    if h.get("insecure"):
+        params["insecure"] = "1"
+    if h.get("cert_sha256"):
+        params["pinSHA256"] = h["cert_sha256"]
+    q = urllib.parse.urlencode(params)
+    pw = urllib.parse.quote(h["password"], safe="")
+    return (f"hysteria2://{pw}@{fmt_host_url(host)}:{h['port']}/?{q}"
+            f"#{urllib.parse.quote(h['name'], safe='')}")
+
+
+def all_uris(meta):
+    uris = [ss_uri(meta["host"], n) for n in meta["nodes"]]
+    if reality_node(meta):
+        uris.append(reality_uri(meta["host"], reality_node(meta)))
+    if hy2_node(meta):
+        uris.append(hy2_uri(meta["host"], hy2_node(meta)))
+    return uris
 
 
 def ss_uri(host, node):
@@ -57,6 +121,30 @@ def render_clash_js(meta, is_verge):
     )
     sig = "function main(config, profileName) {" if is_verge else "const main = (config) => {"
     udp_js = "true" if meta["udp"] else "false"
+    extra = []
+    r = reality_node(meta)
+    if r:
+        extra.append({
+            "name": r["name"], "type": "vless", "server": meta["host"],
+            "port": r["port"], "uuid": r["uuid"], "network": "tcp", "tls": True,
+            "udp": True, "flow": r.get("flow", "xtls-rprx-vision"),
+            "servername": r["server_name"],
+            "reality-opts": {"public-key": r["public_key"], "short-id": r["short_id"]},
+            "client-fingerprint": r.get("fingerprint", "chrome"),
+        })
+    h = hy2_node(meta)
+    if h:
+        proxy = {
+            "name": h["name"], "type": "hysteria2", "server": meta["host"],
+            "port": h["port"], "password": h["password"], "sni": h["server_name"],
+            "alpn": h.get("alpn", ["h3"]),
+        }
+        if h.get("insecure"):
+            proxy["skip-cert-verify"] = True
+        if h.get("cert_sha256"):
+            proxy["fingerprint"] = h["cert_sha256"]
+        extra.append(proxy)
+    extra_js = json.dumps(extra, ensure_ascii=False, indent=2)
     return f"""// ===== 风驰 WindRush v{meta['version']} 配置区 =====
 var MODE = {json.dumps(meta['mode'])};
 var VPS = {json.dumps(meta['host'])};
@@ -65,10 +153,12 @@ var UDP = {udp_js};
 var NODES = [
 {nodes_js}
 ];
+var EXTRA = {extra_js};
 // =================================================
 
 {sig}
-  var names = NODES.map(function (n) {{ return n.name; }});
+  var names = NODES.map(function (n) {{ return n.name; }})
+    .concat(EXTRA.map(function (n) {{ return n.name; }}));
   config["unified-delay"] = true;
   config["tcp-concurrent"] = true;
   config["keep-alive-interval"] = 15;
@@ -81,7 +171,7 @@ var NODES = [
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     return p;
   }});
-  config.proxies = nodes.concat(original);
+  config.proxies = nodes.concat(EXTRA).concat(original);
   if (MODE === "relay") {{
     var transitNames = original.map(function (p) {{ return p.name; }});
     var groups = [
@@ -116,9 +206,42 @@ def render_mihomo_yaml(meta):
         lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
         if meta["mode"] == "relay":
             lines.append('    dialer-proxy: "✈️ 前置中转"')
+    r = reality_node(meta)
+    if r:
+        if r.get("placeholder"):
+            lines.append("  # [WARN] Reality 占位密钥（dry-run 生成，不可用于真实连接）")
+        lines += [
+            f"  - name: {json.dumps(r['name'], ensure_ascii=False)}",
+            "    type: vless",
+            f"    server: {json.dumps(meta['host'])}",
+            f"    port: {r['port']}",
+            f"    uuid: {json.dumps(r['uuid'])}",
+            "    network: tcp",
+            "    tls: true",
+            "    udp: true",
+            f"    flow: {r.get('flow', 'xtls-rprx-vision')}",
+            f"    servername: {json.dumps(r['server_name'])}",
+            f"    reality-opts: {{ public-key: {json.dumps(r['public_key'])}, short-id: {json.dumps(r['short_id'])} }}",
+            f"    client-fingerprint: {r.get('fingerprint', 'chrome')}",
+        ]
+    h = hy2_node(meta)
+    if h:
+        lines += [
+            f"  - name: {json.dumps(h['name'], ensure_ascii=False)}",
+            "    type: hysteria2",
+            f"    server: {json.dumps(meta['host'])}",
+            f"    port: {h['port']}",
+            f"    password: {json.dumps(h['password'])}",
+            f"    sni: {json.dumps(h['server_name'])}",
+            f"    alpn: [{', '.join(h.get('alpn', ['h3']))}]",
+        ]
+        if h.get("insecure"):
+            lines.append("    skip-cert-verify: true  # 自签证书，靠下方 fingerprint pin 校验")
+        if h.get("cert_sha256"):
+            lines.append(f"    fingerprint: {json.dumps(h['cert_sha256'])}")
     groups = []
-    if len(meta["nodes"]) > 1:
-        names = ", ".join(json.dumps(n["name"], ensure_ascii=False) for n in meta["nodes"])
+    if len(all_names(meta)) > 1:
+        names = ", ".join(json.dumps(n, ensure_ascii=False) for n in all_names(meta))
         groups += [
             '  - name: "⚡ 风驰自动优选"',
             "    type: url-test",
@@ -165,8 +288,30 @@ def render_singbox_client(meta):
         if meta["mode"] == "relay":
             ob["detour"] = "transit-select"
         outbounds.append(ob)
-    if len(meta["nodes"]) > 1:
-        names = [n["name"] for n in meta["nodes"]]
+    r = reality_node(meta)
+    if r:
+        outbounds.append({
+            "type": "vless", "tag": r["name"], "server": meta["host"],
+            "server_port": r["port"], "uuid": r["uuid"],
+            "flow": r.get("flow", "xtls-rprx-vision"),
+            "tls": {"enabled": True, "server_name": r["server_name"],
+                    "utls": {"enabled": True,
+                             "fingerprint": r.get("fingerprint", "chrome")},
+                    "reality": {"enabled": True, "public_key": r["public_key"],
+                                "short_id": r["short_id"]}},
+        })
+    h = hy2_node(meta)
+    if h:
+        tls = {"enabled": True, "server_name": h["server_name"],
+               "alpn": h.get("alpn", ["h3"])}
+        if h.get("insecure"):
+            tls["insecure"] = True  # self-signed; pin is in nodes.json/uris
+        outbounds.append({
+            "type": "hysteria2", "tag": h["name"], "server": meta["host"],
+            "server_port": h["port"], "password": h["password"], "tls": tls,
+        })
+    if len(all_names(meta)) > 1:
+        names = all_names(meta)
         outbounds = [
             {"type": "selector", "tag": "windrush-select",
              "outbounds": ["windrush-auto"] + names, "default": "windrush-auto"},
@@ -186,6 +331,7 @@ def render_surge(meta):
     udp_s = "true" if meta["udp"] else "false"
     lines = [
         f"# WindRush v{meta['version']} Surge 5+ 片段（注：Surge 不支持 h2mux，仍享受内核调优与 204 真实 RTT 优选）",
+    ] + ([extra_note(meta).rstrip("\n")] if extra_note(meta) else []) + [
         "[Proxy]",
     ]
     for n in meta["nodes"]:
@@ -207,7 +353,7 @@ def render_surge(meta):
 def render_shadowrocket(meta, uris):
     lines = [
         f"# WindRush v{meta['version']} Shadowrocket（注：不支持 h2mux；relay 链式需在 App 内手动给节点设置转发）",
-        "# 逐条复制下面 ss:// 链接导入，或用 sub-base64.txt 订阅导入：",
+        "# 逐条复制下面链接导入（ss:// / vless:// Reality / hysteria2://），或用 sub-base64.txt 订阅导入：",
     ]
     lines += uris
     return "\n".join(lines) + "\n"
@@ -215,14 +361,18 @@ def render_shadowrocket(meta, uris):
 
 def render_loon(meta):
     udp_s = "true" if meta["udp"] else "false"
-    lines = [f"# WindRush v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）", "[Proxy]"]
+    lines = [f"# WindRush v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）"]
+    if extra_note(meta):
+        lines.append(extra_note(meta).rstrip("\n"))
+    lines.append("[Proxy]")
     for n in meta["nodes"]:
         lines.append(
             f"{n['name']} = Shadowsocks, {meta['host']}, {n['port']}, {n['method']}, "
             f"\"{n['password']}\", udp={udp_s}, fast-open=true"
         )
     names = ", ".join(n["name"] for n in meta["nodes"])
-    lines += ["", "[Proxy Group]", f"⚡ 风驰 = select, {names}"]
+    if names:
+        lines += ["", "[Proxy Group]", f"⚡ 风驰 = select, {names}"]
     return "\n".join(lines) + "\n"
 
 
@@ -231,6 +381,7 @@ def render_qx(meta):
         f"# WindRush v{meta['version']} Quantumult X 说明\n"
         "# [注意] Quantumult X 当前不支持 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 与 h2mux。\n"
         "# 如需在 QX 上使用，请等待 v2.0.0 的 Trojan / SS-AEAD 兼容入口，或在 iOS 上改用 Shadowrocket / Surge / Stash / Sing-box。\n"
+        + extra_note(meta)
     )
 
 
@@ -261,7 +412,7 @@ def main():
     out_dir = args[1]
     os.makedirs(out_dir, exist_ok=True)
 
-    uris = [ss_uri(meta["host"], n) for n in meta["nodes"]]
+    uris = all_uris(meta)
     contents = {
         "flclash": lambda: render_clash_js(meta, is_verge=False),
         "verge": lambda: render_clash_js(meta, is_verge=True),

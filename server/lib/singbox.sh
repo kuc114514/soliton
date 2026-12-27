@@ -10,10 +10,17 @@
 #              socks5://[<user>:<pass>@]<host>:<port>[#<tag>]   (IPv6 host in [brackets])
 #              <host>:<port>:ss2022:<password>  (IPv4 shorthand, default aes-128 method)
 # No remote targets => generated config is semantically identical to v1.1.
+# v1.3 multi-protocol (optional): PROTOCOLS=ss2022,reality,hy2 (default ss2022,
+#   backward compatible), REALITY_PORT (default 443/tcp), REALITY_SNI (default
+#   www.microsoft.com, a candidate dest - replaceable), HY2_PORT (default
+#   443/udp), TLS_CERT/TLS_KEY (existing cert for hy2; else openssl self-signed
+#   next to the config + SHA256 pin printed). Reality keypair: sing-box binary
+#   first, then python cryptography, then openssl X25519; none available =>
+#   hard error, except dry-run which uses clearly-labelled placeholder keys.
 
 wr_build_singbox() {
   WR_OUT_CFG="$1" WR_OUT_CREDS="$2" WR_OUT_NODES="$3" python3 - <<'PYEOF'
-import base64, ipaddress, json, os, re, secrets, sys
+import base64, hashlib, ipaddress, json, os, re, secrets, shutil, subprocess, sys, uuid
 from urllib.parse import unquote
 
 def fail(msg):
@@ -38,6 +45,65 @@ strategy = os.environ.get("OUTBOUND_STRATEGY", "urltest") or "urltest"
 remote_mux = (os.environ.get("REMOTE_MUX", "on") or "on") != "off"
 urltest_url = os.environ.get("URLTEST_URL", "") or "http://www.gstatic.com/generate_204"
 keep_local = os.environ.get("KEEP_LOCAL_DIRECT", "0") == "1"
+dry_run = os.environ.get("DRY_RUN", "0") == "1"
+# v1.3 protocols
+protocols_raw = (os.environ.get("PROTOCOLS", "") or "ss2022").strip().lower()
+protocols = []
+for _p in protocols_raw.split(","):
+    _p = _p.strip()
+    if _p in ("hysteria2", "hy2"):
+        _p = "hy2"
+    if _p and _p not in protocols:
+        protocols.append(_p)
+for _p in protocols:
+    if _p not in ("ss2022", "reality", "hy2"):
+        fail(f"bad --protocols entry: {_p} (choose from ss2022,reality,hy2)")
+if not protocols:
+    fail("--protocols must name at least one of ss2022,reality,hy2")
+if mode == "kernel-only" and protocols != ["ss2022"]:
+    fail("--protocols reality/hy2 needs relay/direct mode (kernel-only has no sing-box)")
+def _port_env(name, default):
+    raw = os.environ.get(name, "") or str(default)
+    try:
+        v = int(raw)
+    except ValueError:
+        fail(f"bad {name}: not a number")
+    if not 1 <= v <= 65535:
+        fail(f"bad {name}: port out of range")
+    return v
+reality_port = _port_env("REALITY_PORT", 443)
+hy2_port = _port_env("HY2_PORT", 443)
+reality_sni = (os.environ.get("REALITY_SNI", "") or "www.microsoft.com").strip()
+if not re.match(r"^(?=.{1,253}$)[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$", reality_sni):
+    fail(f"bad --reality-sni: {reality_sni} (expected a domain like www.microsoft.com)")
+tls_cert = os.environ.get("TLS_CERT", "")
+tls_key = os.environ.get("TLS_KEY", "")
+if bool(tls_cert) != bool(tls_key):
+    fail("--tls-cert and --tls-key must be given together")
+if tls_cert and "hy2" not in protocols:
+    print("[WARN] --tls-cert/--tls-key given but hy2 not in --protocols; ignoring", file=sys.stderr)
+for _label, _path in (("--tls-cert", tls_cert), ("--tls-key", tls_key)):
+    if _path and "hy2" in protocols and not os.path.isfile(_path):
+        fail(f"{_label} not found: {_path}")
+# port conflict detection, per transport (reality tcp/443 + hy2 udp/443 coexist)
+if count < 1 or base < 1 or base + count - 1 > 65535:
+    fail("bad --port/--count: ss2022 port range out of bounds")
+_tcp, _udp = {}, {}
+def _claim(table, proto, port, owner):
+    if port in table:
+        fail(f"port conflict: {proto}/{port} wanted by both {table[port]} and {owner}; "
+             "change --port/--reality-port/--hy2-port/--probe-port")
+    table[port] = owner
+if "ss2022" in protocols:
+    for _i in range(count):
+        _claim(_tcp, "tcp", base + _i, "ss2022")
+        _claim(_udp, "udp", base + _i, "ss2022")
+if "reality" in protocols:
+    _claim(_tcp, "tcp", reality_port, "reality")
+if "hy2" in protocols:
+    _claim(_udp, "udp", hy2_port, "hysteria2")
+if probe_port:
+    _claim(_tcp, "tcp", probe_port, "204 probe")
 if strategy not in ("urltest", "selector"):
     fail(f"bad --outbound-strategy: {strategy} (urltest|selector)")
 
@@ -157,6 +223,7 @@ if remotes and mode == "kernel-only":
 
 # ---- inbound entries (v1.1 semantics) --------------------------------------
 old = {}
+old_kv = {}
 old_file = os.environ.get("OLD_CREDS_FILE", "")
 if old_file and os.path.isfile(old_file):
     for line in open(old_file, encoding="utf-8"):
@@ -164,12 +231,15 @@ if old_file and os.path.isfile(old_file):
         if line.startswith("port=") and " password=" in line:
             p, pw = line[5:].split(" password=", 1)
             old[int(p)] = pw
+        elif "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            old_kv[k.strip()] = v.strip()
 
 def gen_pw():
     return base64.b64encode(secrets.token_bytes(16)).decode()
 
 inbounds, nodes, cred_lines = [], [], []
-for i in range(count):
+for i in range(count if "ss2022" in protocols else 0):
     port = base + i
     pw = old.get(port) or gen_pw()
     cred_lines.append(f"port={port} password={pw}")
@@ -182,12 +252,182 @@ for i in range(count):
     name = "⚡ 风驰落地" if i == 0 else f"⚡ 风驰出口{i + 1}"
     nodes.append({"name": name, "port": pub, "method": "2022-blake3-aes-128-gcm", "password": pw})
 
+# ---- v1.3: reality / hysteria2 inbounds ------------------------------------
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+def reality_keypair():
+    """(private, public, placeholder). sing-box > cryptography > openssl."""
+    if os.environ.get("WR_MOCK_NO_KEYGEN") != "1":
+        binary = (os.environ.get("WINDRUSH_SINGBOX_BIN") or os.environ.get("WR_SINGBOX_BIN")
+                  or shutil.which("sing-box"))
+        if binary and os.path.isfile(binary):
+            try:
+                out = subprocess.run([binary, "generate", "reality-keypair"],
+                                     capture_output=True, text=True, timeout=15).stdout
+                priv = pub = None
+                for line in out.splitlines():
+                    if line.startswith("PrivateKey:"):
+                        priv = line.split(":", 1)[1].strip()
+                    elif line.startswith("PublicKey:"):
+                        pub = line.split(":", 1)[1].strip()
+                if priv and pub:
+                    return priv, pub, False
+            except Exception:
+                pass
+        try:
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+            from cryptography.hazmat.primitives import serialization
+            key = X25519PrivateKey.generate()
+            priv = key.private_bytes(serialization.Encoding.Raw,
+                                     serialization.PrivateFormat.Raw,
+                                     serialization.NoEncryption())
+            pub = key.public_key().public_bytes(serialization.Encoding.Raw,
+                                                serialization.PublicFormat.Raw)
+            return b64url(priv), b64url(pub), False
+        except ImportError:
+            pass
+        openssl = shutil.which("openssl") if os.environ.get("WR_MOCK_NO_OPENSSL") != "1" else None
+        if openssl:
+            try:
+                pem = subprocess.run([openssl, "genpkey", "-algorithm", "X25519"],
+                                     capture_output=True, timeout=15, check=True).stdout
+                der = base64.b64decode(b"".join(
+                    ln for ln in pem.splitlines() if ln and not ln.startswith(b"-----")))
+                priv = der[-32:]  # PKCS8 tail is the raw X25519 private key
+                spki = subprocess.run([openssl, "pkey", "-pubout", "-outform", "DER"],
+                                      input=pem, capture_output=True, timeout=15, check=True).stdout
+                pub = spki[-32:]  # SPKI tail is the raw X25519 public key
+                if len(priv) == 32 and len(pub) == 32:
+                    return b64url(priv), b64url(pub), False
+            except Exception:
+                pass
+    if dry_run:
+        print("[WARN] no sing-box binary / cryptography / openssl to generate a Reality "
+              "keypair: dry-run uses PLACEHOLDER keys (marked in nodes.json); "
+              "a real install will refuse until one is available", file=sys.stderr)
+        return b64url(b"\x00" * 32), b64url(b"\x00" * 32), True
+    fail("cannot generate Reality X25519 keypair: need the sing-box binary "
+         "(normally installed by install.sh), python3-cryptography, or openssl; "
+         "install one and retry (no placeholder keys are ever used for a real install)")
+
+def cert_pin(cert_path):
+    """SHA256 of the cert DER, hex - the pin clients verify against."""
+    try:
+        data = open(cert_path, "rb").read()
+        body = b"".join(ln.strip() for ln in data.splitlines()
+                        if ln.strip() and not ln.startswith(b"-----"))
+        der = base64.b64decode(body)
+    except Exception:
+        return None
+    return hashlib.sha256(der).hexdigest()
+
+protocols_meta = {"ss2022": {"enabled": "ss2022" in protocols,
+                             "count": count if "ss2022" in protocols else 0}}
+cfg_dir = os.path.dirname(os.path.abspath(os.environ["WR_OUT_CFG"]))
+
+if "reality" in protocols:
+    if old_kv.get("reality_private_key") and old_kv.get("reality_public_key"):
+        r_priv, r_pub = old_kv["reality_private_key"], old_kv["reality_public_key"]
+        r_placeholder = old_kv.get("reality_placeholder") == "1"
+    else:
+        r_priv, r_pub, r_placeholder = reality_keypair()
+    r_uuid = old_kv.get("reality_uuid") or str(uuid.uuid4())
+    r_sid = old_kv.get("reality_short_id") or secrets.token_hex(8)
+    inbounds.append({
+        "type": "vless", "tag": "windrush-reality", "listen": "::",
+        "listen_port": reality_port,
+        "users": [{"uuid": r_uuid, "flow": "xtls-rprx-vision"}],
+        "tls": {"enabled": True, "server_name": reality_sni,
+                "reality": {"enabled": True,
+                            "handshake": {"server": reality_sni, "server_port": 443},
+                            "private_key": r_priv, "short_id": [r_sid]}},
+    })
+    cred_lines += [f"reality_uuid={r_uuid}", f"reality_private_key={r_priv}",
+                   f"reality_public_key={r_pub}", f"reality_short_id={r_sid}",
+                   f"reality_placeholder={'1' if r_placeholder else '0'}"]
+    # nodes.json carries client fields only - never the private key.
+    protocols_meta["reality"] = {
+        "enabled": True, "name": "⚡ 风驰 Reality", "port": reality_port,
+        "listen_port": reality_port, "uuid": r_uuid, "public_key": r_pub,
+        "short_id": r_sid, "server_name": reality_sni,
+        "flow": "xtls-rprx-vision", "fingerprint": "chrome",
+        "placeholder": r_placeholder,
+    }
+    print(f"[reality] tcp/{reality_port} sni={reality_sni} public_key={r_pub}"
+          + (" (PLACEHOLDER - dry-run only)" if r_placeholder else ""))
+
+if "hy2" in protocols:
+    hy2_pw = old_kv.get("hy2_password") or base64.urlsafe_b64encode(
+        secrets.token_bytes(24)).decode().rstrip("=")
+    try:
+        ipaddress.ip_address(public_host)
+        hy2_sni = "windrush.local"
+        san = f"DNS:windrush.local,IP:{public_host}"
+    except ValueError:
+        hy2_sni = public_host if public_host != "__VPS_IP__" else "windrush.local"
+        san = f"DNS:{hy2_sni}"
+    if tls_cert:
+        cert_path, key_path, self_signed = tls_cert, tls_key, False
+    else:
+        cert_path = os.path.join(cfg_dir, "hy2-cert.pem")
+        key_path = os.path.join(cfg_dir, "hy2-key.pem")
+        self_signed = True
+        reuse = bool(old_file) and os.path.isfile(cert_path) and os.path.isfile(key_path)
+        if not reuse and old_file:
+            # upgrade: previous self-signed cert sits next to credentials.txt;
+            # copy it over so the pin clients already trust stays valid.
+            _src_dir = os.path.dirname(os.path.abspath(old_file))
+            _src_c = os.path.join(_src_dir, "hy2-cert.pem")
+            _src_k = os.path.join(_src_dir, "hy2-key.pem")
+            if os.path.isfile(_src_c) and os.path.isfile(_src_k):
+                os.makedirs(cfg_dir, exist_ok=True)
+                for _src, _dst in ((_src_c, cert_path), (_src_k, key_path)):
+                    with open(_src, "rb") as _f:
+                        _data = _f.read()
+                    with open(_dst, "wb") as _f:
+                        _f.write(_data)
+                reuse = True
+        if not reuse:
+            openssl = shutil.which("openssl") if os.environ.get("WR_MOCK_NO_OPENSSL") != "1" else None
+            if not openssl:
+                fail("hysteria2 needs a TLS certificate: openssl not found to self-sign one; "
+                     "install openssl or pass --tls-cert/--tls-key with an existing cert")
+            os.makedirs(cfg_dir, exist_ok=True)
+            r = subprocess.run(
+                [openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                 "ec_paramgen_curve:P-256", "-keyout", key_path, "-out", cert_path,
+                 "-days", "3650", "-nodes", "-subj", f"/CN={hy2_sni}",
+                 "-addext", f"subjectAltName={san}"],
+                capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                fail("openssl self-signed cert generation failed: "
+                     + (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+        for _p in (cert_path, key_path):
+            os.chmod(_p, 0o600)
+    pin = cert_pin(cert_path)
+    inbounds.append({
+        "type": "hysteria2", "tag": "windrush-hy2", "listen": "::",
+        "listen_port": hy2_port, "users": [{"password": hy2_pw}],
+        "tls": {"enabled": True, "server_name": hy2_sni, "alpn": ["h3"],
+                "certificate_path": cert_path, "key_path": key_path},
+    })
+    cred_lines += [f"hy2_password={hy2_pw}", f"hy2_cert_sha256={pin or ''}"]
+    protocols_meta["hysteria2"] = {
+        "enabled": True, "name": "⚡ 风驰 Hysteria2", "port": hy2_port,
+        "listen_port": hy2_port, "password": hy2_pw, "server_name": hy2_sni,
+        "alpn": ["h3"], "cert_sha256": pin, "self_signed": self_signed,
+        "insecure": self_signed,
+    }
+    print(f"[hy2] udp/{hy2_port} sni={hy2_sni} cert_sha256_pin={pin}"
+          + (" (self-signed: clients must skip verify / pin this hash)" if self_signed else ""))
+
 outbounds = [{"type": "direct", "tag": "direct"}]
 rules = []
 
 if not remotes:
     # v1.1 path, unchanged: relay loopback outbounds + first entry direct.
-    for i in range(count):
+    for i in range(count if "ss2022" in protocols else 0):
         port = base + i
         if mode == "relay" and i >= 1:
             target = target_base + i
@@ -206,7 +446,8 @@ if not remotes:
                       "server_port": target, "method": target_method, "password": target_password}
             outbounds.append(ob)
             rules.append({"inbound": f"windrush-{port}", "outbound": f"loop-{port}"})
-    rules.append({"inbound": f"windrush-{base}", "outbound": "direct"})
+    if "ss2022" in protocols:
+        rules.append({"inbound": f"windrush-{base}", "outbound": "direct"})
     final = "direct"
     chain = {"enabled": False, "strategy": None, "keep_local_direct": False, "remotes": []}
 else:
@@ -257,7 +498,10 @@ else:
         rules.append({"ip_cidr": sorted(set(cidrs)), "outbound": "direct"})
     if domains:
         rules.append({"domain": sorted(set(domains)), "outbound": "direct"})
-    if keep_local:
+    if keep_local and "ss2022" not in protocols:
+        print("[WARN] --keep-local-direct has no ss2022 entry to keep local; "
+              "reality/hy2 traffic chains to remotes", file=sys.stderr)
+    if keep_local and "ss2022" in protocols:
         # first entry stays a local-direct node; the rest chain to remotes.
         rules.append({"inbound": f"windrush-{base}", "outbound": "direct"})
         if count == 1 and strategy == "urltest":
@@ -290,10 +534,15 @@ if probe_port:
 for n in nodes:
     endpoints.append({"name": n["name"],
                       "target": f"tcp://{fmt_host(public_host)}:{n['port']}"})
+if "reality" in protocols:
+    endpoints.append({"name": protocols_meta["reality"]["name"],
+                      "target": f"tcp://{fmt_host(public_host)}:{reality_port}"})
+# hy2 is UDP: no honest connect-probe, so it stays out of endpoints[];
+# `windrush status` checks its UDP listen socket instead.
 
-meta = {"schema_version": "1.2", "version": version, "mode": mode, "host": public_host,
+meta = {"schema_version": "1.3", "version": version, "mode": mode, "host": public_host,
         "probe_port": probe_port, "probe_path": probe_path, "udp": udp, "nodes": nodes,
-        "chain": chain, "endpoints": endpoints}
+        "protocols": protocols_meta, "chain": chain, "endpoints": endpoints}
 
 for path, content in [
     (os.environ["WR_OUT_CFG"], json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"),

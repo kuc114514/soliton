@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v1.2: modular orchestrator
+# 风驰 WindRush installer v1.3: modular orchestrator
 #   L0 detect -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
 # Modes: relay (transit+loopback+probe) | direct | kernel-only
 set -euo pipefail
@@ -29,6 +29,12 @@ OUTBOUND_STRATEGY="${WINDRUSH_OUTBOUND_STRATEGY:-urltest}"
 REMOTE_MUX="${WINDRUSH_REMOTE_MUX:-on}"
 URLTEST_URL="${WINDRUSH_URLTEST_URL:-http://www.gstatic.com/generate_204}"
 KEEP_LOCAL_DIRECT="${WINDRUSH_KEEP_LOCAL_DIRECT:-0}"
+PROTOCOLS="${WINDRUSH_PROTOCOLS:-ss2022}"
+REALITY_PORT="${WINDRUSH_REALITY_PORT:-443}"
+REALITY_SNI="${WINDRUSH_REALITY_SNI:-www.microsoft.com}"
+HY2_PORT="${WINDRUSH_HY2_PORT:-443}"
+TLS_CERT="${WINDRUSH_TLS_CERT:-}"
+TLS_KEY="${WINDRUSH_TLS_KEY:-}"
 DRY_RUN=0; INTERACTIVE=0; KEEP=0
 
 usage() {
@@ -58,6 +64,13 @@ Usage: bash server/install.sh [--mode relay|direct|kernel-only] [options]
   --remote-mux on|off    h2mux to ss2022 remotes (default on; socks5 ignores)
   --urltest-url URL      urltest probe URL (default gstatic generate_204)
   --keep-local-direct    first entry stays local-direct; rest chain to remotes
+  --protocols LIST       ss2022,reality,hy2 any combo (default ss2022, v1.2-compatible)
+  --reality-port N       VLESS-Reality TCP port (default 443)
+  --reality-sni DOMAIN   Reality dest/SNI (default www.microsoft.com, a candidate
+                         TLS1.3+H2 site; replace with any such domain you prefer)
+  --hy2-port N           Hysteria2 UDP port (default 443; may equal reality TCP port)
+  --tls-cert F --tls-key F  existing cert for hy2 (default: openssl self-signed,
+                         SHA256 pin printed; clients pin it / skip verify)
   --interactive          wizard (environment summary + 2-3 questions)
   --keep-credentials     reuse existing passwords (upgrade)
   --dry-run              generate into --out-dir only, touch nothing
@@ -90,6 +103,12 @@ while [ $# -gt 0 ]; do
     --remote-mux) REMOTE_MUX="$2"; shift 2;;
     --urltest-url) URLTEST_URL="$2"; shift 2;;
     --keep-local-direct) KEEP_LOCAL_DIRECT=1; shift;;
+    --protocols) PROTOCOLS="$2"; shift 2;;
+    --reality-port) REALITY_PORT="$2"; shift 2;;
+    --reality-sni) REALITY_SNI="$2"; shift 2;;
+    --hy2-port) HY2_PORT="$2"; shift 2;;
+    --tls-cert) TLS_CERT="$2"; shift 2;;
+    --tls-key) TLS_KEY="$2"; shift 2;;
     --out-dir) OUT_DIR="$2"; shift 2;;
     --interactive) INTERACTIVE=1; shift;;
     --keep-credentials) KEEP=1; shift;;
@@ -103,6 +122,13 @@ case "$MODE" in relay|direct|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;;
 case "$TARGET_PROTO" in ss|socks|http) ;; *) echo "bad target-proto: $TARGET_PROTO"; exit 1;; esac
 case "$OUTBOUND_STRATEGY" in urltest|selector) ;; *) echo "bad outbound-strategy: $OUTBOUND_STRATEGY (urltest|selector)"; exit 1;; esac
 case "$REMOTE_MUX" in on|off) ;; *) echo "bad remote-mux: $REMOTE_MUX (on|off)"; exit 1;; esac
+case ",$PROTOCOLS," in
+  *",reality,"*|*",hy2,"*|*",hysteria2,"*)
+    [ "$MODE" = "kernel-only" ] && { echo "[ERR] --protocols reality/hy2 needs relay/direct mode (kernel-only has no sing-box)"; exit 1; } ;;
+esac
+if { [ -n "$TLS_CERT" ] && [ -z "$TLS_KEY" ]; } || { [ -z "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; }; then
+  echo "[ERR] --tls-cert and --tls-key must be given together"; exit 1
+fi
 if [ -n "$REMOTE_TARGETS_FILE" ] && [ ! -f "$REMOTE_TARGETS_FILE" ]; then
   echo "[ERR] --remote-targets-file not found: $REMOTE_TARGETS_FILE"; exit 1
 fi
@@ -177,7 +203,8 @@ fi
 
 export MODE BASE_PORT COUNT TARGET_BASE TARGET_PROTO TARGET_METHOD TARGET_PASSWORD TARGET_USER \
   PUBLIC_HOST PUBLIC_PORT PROBE_PORT PROBE_PATH NO_UDP VERSION \
-  REMOTE_TARGETS REMOTE_TARGETS_FILE OUTBOUND_STRATEGY REMOTE_MUX URLTEST_URL KEEP_LOCAL_DIRECT
+  REMOTE_TARGETS REMOTE_TARGETS_FILE OUTBOUND_STRATEGY REMOTE_MUX URLTEST_URL KEEP_LOCAL_DIRECT \
+  PROTOCOLS REALITY_PORT REALITY_SNI HY2_PORT TLS_CERT TLS_KEY
 OLD_CREDS_FILE=""
 [ "$KEEP" = "1" ] && [ -f "$WR_CONF_DIR/credentials.txt" ] && OLD_CREDS_FILE="$WR_CONF_DIR/credentials.txt"
 export OLD_CREDS_FILE
@@ -198,6 +225,12 @@ outbound_strategy=$OUTBOUND_STRATEGY
 remote_mux=$REMOTE_MUX
 urltest_url=$URLTEST_URL
 keep_local_direct=$KEEP_LOCAL_DIRECT
+protocols=$PROTOCOLS
+reality_port=$REALITY_PORT
+reality_sni=$REALITY_SNI
+hy2_port=$HY2_PORT
+tls_cert=$TLS_CERT
+tls_key=$TLS_KEY
 remote_enabled=$([ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ] && echo 1 || echo 0)
 version=$VERSION
 EOF
@@ -243,6 +276,7 @@ if [ "$MODE" = "kernel-only" ]; then
 fi
 
 wr_ensure_singbox
+export WR_SINGBOX_BIN
 mkdir -p "$WR_CONF_DIR/client"
 wr_build_singbox "$WR_CONF_DIR/sing-box.json" "$WR_CONF_DIR/credentials.txt" "$WR_CONF_DIR/nodes.json"
 "$WR_SINGBOX_BIN" check -c "$WR_CONF_DIR/sing-box.json"
@@ -260,6 +294,8 @@ echo "凭据(勿外发): $WR_CONF_DIR/credentials.txt"
 echo "客户端配置(已填好地址密码, 按你的客户端拿): $WR_CONF_DIR/client/"
 ls "$WR_CONF_DIR/client" | sed 's/^/  /'
 wr_firewall_hint "${BASE_PORT}:$((BASE_PORT + COUNT - 1))" "$PROBE_PORT"
+case ",$PROTOCOLS," in *",reality,"*) echo "防火墙/安全组另放行: ${REALITY_PORT}/tcp (Reality)";; esac
+case ",$PROTOCOLS," in *",hy2,"*|*",hysteria2,"*) echo "防火墙/安全组另放行: ${HY2_PORT}/udp (Hysteria2)";; esac
 if command -v qrencode >/dev/null 2>&1 && [ -f "$WR_CONF_DIR/client/uris.txt" ]; then
   echo "首节点二维码(手机扫码导入):"
   head -n1 "$WR_CONF_DIR/client/uris.txt" | qrencode -t ANSIUTF8 || true

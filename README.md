@@ -8,9 +8,9 @@
 不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v1.2.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.3.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
-[![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20h2mux-purple.svg)](#核心原理)
+[![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
 
 [适用场景](#适用场景) · [核心原理](#核心原理) · [架构拓扑](#架构拓扑) · [实测数据](#自测数据对比) · [快速开始](#快速开始) · [接入向导](docs/QUICKSTART.md) · [版本与升级](docs/VERSIONING.md) · [路线图](#路线图) · [FAQ](#faq)
@@ -19,7 +19,7 @@
 
 ---
 
-> **v1.2.0 已发布**：远程链式出站 + 多落地（urltest 自动优选/故障切换）、`windrush status` 七项体检、`windrush share` 一次性 token 扫码导入、`windrush check` 多入口探活。100% 向后兼容 v1.1（不传远程目标时行为不变）。详见 [CHANGELOG](CHANGELOG.md)。
+> **v1.3.0 已发布**：零域名多协议——SS2022 + VLESS-Reality + Hysteria2 同机共存（`--protocols ss2022,reality,hy2`），全客户端导出，`windrush status` 八项体检（含 UDP 监听/Reality 完整性）。100% 向后兼容 v1.2（不传 `--protocols` 时行为不变）。详见 [CHANGELOG](CHANGELOG.md)。
 
 ## 适用场景
 
@@ -32,7 +32,8 @@
 | **多台自建 VPS 中转**（入口机 → 落地机） | `relay` + `--remote-targets-file` | 内核 + h2mux + 204 探针 + 链式出站 | 入口到落地保持长连接复用；多落地 `urltest` 自动选最快、挂了自动切换 |
 | **直连自建 VPS 节点**（无中转） | `direct` | 内核 + h2mux | 降低网页首屏、API/AI 对话等短连接首包延迟（无需探针） |
 | **已有节点仅做系统调优** | `kernel-only` | 仅内核 sysctl | 不装 sing-box，零侵入叠加 BBR/fq/抗慢启动/低缓冲膨胀 |
-| 网游 UDP / 单线程带宽跑分 | 不适用 | — | 本方案聚焦 TCP TTFB 与短连接响应，不加速 UDP，不突破物理带宽 |
+| **裸 IP 无域名、SS2022 被干扰** | `direct`/`relay` + `--protocols ss2022,reality,hy2` | Reality 伪装 TLS + Hy2 UDP 弱网 | 零域名零证书多一条活路，弱网丢包下 Hy2 更稳 |
+| 网游 UDP / 单线程带宽跑分 | 不适用 | — | 本方案聚焦 TCP TTFB 与短连接响应，不突破物理带宽（Hy2 是代理通道，不是游戏加速） |
 
 ## 核心原理
 
@@ -135,6 +136,10 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--remote-mux` | `on` | 到 ss2022 远端的 h2mux 复用（socks5 忽略） |
 | `--urltest-url` | gstatic 204 | 多落地测速 URL |
 | `--keep-local-direct` | — | 首入口保留本机直连，其余入口链到远程落地 |
+| `--protocols` / `WINDRUSH_PROTOCOLS` | `ss2022` | 协议组合：`ss2022,reality,hy2` 任意组合，同机共存 |
+| `--reality-port` / `--reality-sni` | `443` / `www.microsoft.com` | VLESS-Reality TCP 端口与伪装目标站（候选值，可换任意 TLS1.3+H2 域名） |
+| `--hy2-port` | `443` | Hysteria2 UDP 端口（可与 Reality TCP 同号） |
+| `--tls-cert` / `--tls-key` | 自签 | Hy2 已有证书（须成对）；默认 openssl 自签并打印 SHA256 pin |
 
 </details>
 
@@ -150,9 +155,9 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | Clash Verge Rev | `clash-verge-override.js` | ✅ | ✅ 同上 |
 | Mihomo / Clash Meta / Stash / OpenWrt(OpenClash/Nikki) | `mihomo-proxies.yaml` | ✅ | ✅ |
 | sing-box / Nekoray / NekoBox / SFA / SFI / Karing / HomeProxy | `sing-box-client.json` | ✅ | ✅ detour |
-| Surge 5+ | `surge.conf` | ❌ 不支持 | ✅ underlying-proxy |
-| Shadowrocket / v2rayN | `uris.txt` / `shadowrocket.conf` | ❌ | 手动设转发 |
-| Loon | `loon.conf` | ❌ | 策略组 |
+| Surge 5+ | `surge.conf` | ❌ 不支持 | ✅ underlying-proxy（不导出 Reality/Hy2，文件内明说） |
+| Shadowrocket / v2rayN | `uris.txt` / `shadowrocket.conf` | ❌ | 手动设转发（含 vless/hysteria2 URI） |
+| Loon | `loon.conf` | ❌ | 策略组（不导出 Reality/Hy2，文件内明说） |
 | Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说，v2.0 兼容入口 |
 | 通用订阅 | `sub-base64.txt` | 视客户端 | 节点列表 |
 
@@ -181,7 +186,7 @@ sudo bash server/install.sh --mode relay --count 3 \
 ### 4. 运维体检与一次性扫码（v1.2 `windrush` CLI）
 
 ```bash
-windrush status            # 七项体检：环境/服务/监听/204探针/内核/出站/权限
+windrush status            # 八项体检：环境/服务/监听(TCP+UDP)/204探针/内核/出站/协议/权限
 windrush status --json     # 机器可读；退出码 0 健康 / 2 降级 / 1 不健康 / 64 参数错
 windrush check             # 多入口并发探活（默认读 nodes.json 的 endpoints）
 windrush check --endpoint tcp://<IP>:9080 --endpoint http://<IP>:18080/p/xxxx
@@ -193,6 +198,22 @@ windrush share --local-only --port 18080   # 最安全：本地 ssh -L 18080:127
 定时巡检一行接 cron 告警：`*/10 * * * * windrush status --json >/dev/null || echo windrush unhealthy | mail -s alert you@example.com`（降级退出码 2、故障 1，按需区分）。
 
 `windrush share` 安全边界（明说）：256-bit 一次性 token、默认 180 秒过期（硬上限 600 秒）、成功拉取后立即销毁、错误请求 10 次自毁、不落日志、内容只在内存生成；但传输是**短时明文 HTTP**（自签 TLS 会被手机客户端拒收），token 本身就是钥匙——不要把 URL 发到公开渠道，介意就用 `--local-only` + `ssh -L`。WindRush 不会替你改防火墙规则：公网拉取需自己放行所用端口。二维码依赖系统 `qrencode`，没有时只打印 URL 并明说（不假装有码）。
+
+### 5. 多协议：SS2022 + Reality + Hysteria2（v1.3）
+
+裸 IP、无域名也能开三协议同机共存，互为备份（SS2022 被干扰时切 Reality，弱网丢包时切 Hy2）：
+
+```bash
+sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2
+# 自定义: --reality-port 8443 --reality-sni www.apple.com --hy2-port 9443
+# 有域名证书: --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
+```
+
+- **Reality**（TCP/443 + Vision）：零域名零证书，x25519 密钥自动生成（sing-box → cryptography → openssl；都没有时真实安装报错、绝不用占位密钥上线，dry-run 占位会明确标注）。`--reality-sni` 默认 `www.microsoft.com` 只是候选伪装目标站，可换任意支持 TLS1.3+H2 的域名；目标站可用性不做探测，连不上就换一个重装。
+- **Hysteria2**（UDP/443）：默认 openssl 自签证书，安装打印 SHA256 pin，客户端配置已带 `fingerprint`/`pinSHA256` 校验；只开跳过校验不核对 pin 有中间人风险，有域名证书优先 `--tls-cert/--tls-key`。无 openssl 又无证书会直接报错说明出路。
+- 端口冲突按传输层检测：Reality TCP/443 与 Hy2 UDP/443 可同号；撞 SS2022 端口段/探针端口直接报错。防火墙/安全组记得放行 443/tcp + 443/udp（或你改的端口）。NAT 环境 Reality/Hy2 需自行同号映射（`--public-port` 只映射 SS2022 段）。
+- 客户端：Mihomo/sing-box/FlClash/Verge/URI/订阅全含三协议并进自动优选组；Surge/Loon/QX 片段不导出 Reality/Hy2（文件内明说）。三协议流量同样可链远程落地（v1.2 链式出站），`windrush share` 一次性分发多协议订阅，`windrush status` 查 UDP 监听与 Reality 字段完整性（脱敏）。
+
 
 ## 升级与回滚
 
@@ -207,9 +228,9 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 
 - [x] **v1.0.0** 内核调优 + SS2022/h2mux + 204 探针 + 三模式 + 一键接入 + 客户端脚本自动生成
 - [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针随机路径+双栈、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
-- [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 七项体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
-- [ ] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出
-- [ ] **v2.0.0** 域名/TLS 生态：Trojan/TUIC、ACME 证书自动化、GeoIP/GeoSite 分流、多用户
+- [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
+- [x] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出、status UDP/Reality 检查
+- [ ] **v2.0.0** 域名/TLS 生态：Trojan/TUIC（强依赖域名+可信 TLS）、ACME 证书自动化、GeoIP/GeoSite 分流、多用户
 
 ## FAQ
 
@@ -225,7 +246,7 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 
 <details>
 <summary><strong>能加速游戏吗？</strong></summary>
-不能。本方案面向 TCP 首包延迟与短连接（网页/API/AI 对话），h2mux 只走 TCP，避免 UDP 塞进复用引起抖动。游戏请用 UDP 协议方案。
+不能。本方案面向首包延迟与短连接（网页/API/AI 对话）；v1.3 的 Hysteria2 是 UDP 代理通道（弱网更稳），但不是游戏加速，不保证游戏延迟。
 </details>
 
 <details>

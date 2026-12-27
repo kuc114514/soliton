@@ -3,6 +3,24 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## [1.3.0] - 2026-12-27
+
+零域名多协议。100% 向后兼容 v1.2.0：不传 `--protocols` 时行为与 v1.2 完全一致（仅 SS2022）；`nodes.json` schema 升至 `"1.3"`（新增 `protocols` 字段），v1.1/v1.2 格式仍可被 `gen_clients.py` / `windrush check` / `windrush share` 直接读取。
+
+### 新增
+- 多协议同机共存：`--protocols ss2022,reality,hy2`（任意组合，默认 `ss2022`），单机多入站、按传输层做端口冲突检测（Reality TCP/443 与 Hysteria2 UDP/443 可同号共存；与 SS2022 端口段/204 探针撞端口直接报错）。Reality/Hy2 流量同样走 v1.2 远程链式出站，`--keep-local-direct` 仍只作用于首个 SS2022 入口
+- VLESS + Reality（TCP + Vision，零域名零证书）：`--reality-port`（默认 443）、`--reality-sni`（默认 `www.microsoft.com`，只是候选目标站，可换任意支持 TLS1.3+H2 的域名）；x25519 密钥对生成顺序 sing-box `generate reality-keypair` → python3-cryptography → openssl，三者皆无时真实安装直接报错（绝不用占位密钥上线），`--dry-run` 可用占位密钥且在 `nodes.json`/日志/客户端配置中明确标注。私钥只进 `sing-box.json`/`credentials.txt`（600），不进 `nodes.json`
+- Hysteria2（UDP，弱网/高丢包）：`--hy2-port`（默认 443/udp）；默认 openssl 自签 ECDSA 证书（存配置目录 `hy2-cert.pem`/`hy2-key.pem`，600），安装时打印证书 SHA256 pin，客户端配置带 `fingerprint`/`pinSHA256` + 跳过校验标注；已有证书用 `--tls-cert/--tls-key`（须成对）；无 openssl 又无证书时诚实报错并给出出路。升级（`--keep-credentials`）复用原 Reality 密钥/UUID、Hy2 密码与自签证书，pin 不变
+- 全客户端导出扩展：Mihomo YAML（vless `reality-opts` / hysteria2 `fingerprint`）、sing-box JSON（utls + reality / hy2 tls）、标准 URI（`vless://…security=reality&pbk=&sid=` / `hysteria2://…insecure=1&pinSHA256=`）、FlClash/Clash Verge 覆写脚本、Shadowrocket/订阅均含新节点并进自动优选组；Surge/Loon/Quantumult X 片段不导出 Reality/Hy2 并在文件内明说（支持因版本而异，避免生成不可用配置）
+- `windrush status` 升为八项体检：新增 `protocols` 项（Reality 字段完整性、占位密钥告警、Hy2 证书/pin 存在性，白名单布尔输出绝不打印密钥/密码）；`listen` 按协议查 TCP/UDP 监听（Hy2 查 UDP socket）。`windrush share` 分发多协议订阅（clash/singbox/uri 三格式），纯 Reality/Hy2 节点也可分享。Hy2 不进 `check` 的 endpoints（UDP 无诚实连通探针，不假装测活）
+- 测试矩阵扩展至 125 项（三协议共存/占位密钥/证书 pin/端口冲突/链式共存/升级复用/兼容/status/share 全覆盖）
+
+### 边界（诚实说明）
+- Reality 目标站（SNI）可用性不做启动前探测：默认候选可能被运营商干扰或目标站变更，连不上时换 `--reality-sni` 重装
+- Hy2 自签证书靠 pin 校验：客户端若忽略 `fingerprint`/`pinSHA256` 只开跳过校验，存在中间人风险；有域名证书时优先 `--tls-cert/--tls-key`
+- NAT 环境下 Reality/Hy2 客户端端口即监听端口，需自行做同号端口映射（`--public-port` 只映射 SS2022 段）
+- Trojan/TUIC/ACME/Geo 分流/多用户仍在 v2.0.0（强依赖域名+可信 TLS 生态）
+
 ## [1.2.0] - 2026-12-27
 
 多拓扑 + 可观测 + 易分发。100% 向后兼容 v1.1.0：不传 `--remote-target` 时生成的 sing-box 配置与 v1.1 语义一致，原配置、密码、204 探针路径不变；`nodes.json` 新增可选字段 `schema_version: "1.2"` / `chain` / `endpoints`，v1.1 格式仍可被 `gen_clients.py` 与 `windrush check` 直接读取。

@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于风驰 WindRush v1.2.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + `windrush` 体检/扫码 CLI。
+> 适用于风驰 WindRush v1.3.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/扫码 CLI。
 
 ## 你需要什么
 
@@ -72,10 +72,20 @@ sudo bash server/install.sh --mode relay --count 3 --remote-targets-file /root/r
 `--keep-local-direct` = 首入口本机直连、其余走链式。日常运维：
 
 ```bash
-windrush status     # 七项体检，绝不打印密码
+windrush status     # 八项体检，绝不打印密码
 windrush check      # 多入口探活
 windrush share      # 一次性订阅 URL/二维码（默认 180 秒、拉一次即焚、短时明文 HTTP）
 ```
+
+## 进阶：多协议 SS2022 + Reality + Hysteria2（v1.3）
+
+裸 IP 无域名也能开，互为备份：
+
+```bash
+sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2
+```
+
+Reality 走 TCP/443（伪装目标站默认 `www.microsoft.com`，可 `--reality-sni` 换），Hy2 走 UDP/443（自签证书，安装时打印 SHA256 pin，客户端配置已带 pin 校验）。安全组放行 443/tcp + 443/udp。客户端文件里三协议节点都有（Surge/Loon/QX 除外，文件内明说），选节点时哪个快用哪个。
 
 ## 常见问题
 
@@ -93,3 +103,6 @@ windrush share      # 一次性订阅 URL/二维码（默认 180 秒、拉一次
 | 装完想体检 | `windrush status`（`--json` 给脚本/cron，退出码 0/2/1） |
 | 手机扫码导入 | `windrush share` 打印一次性 URL/二维码，拉取一次即焚；最安全用 `--local-only` + `ssh -L` |
 | 多入口哪个还活着 | `windrush check` |
+| SS2022 被干扰/连不上 | 重装加 `--protocols ss2022,reality,hy2`，客户端切 Reality 节点；安全组放行 443/tcp |
+| Reality 也连不上 | 换伪装目标站：`--reality-sni <支持TLS1.3+H2的域名>` 重装 |
+| Hy2 连不上 | 查安全组 443/udp 是否放行；运营商封 UDP 时改 `--hy2-port` 或只用 Reality |

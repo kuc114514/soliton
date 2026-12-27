@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WindRush multi-environment mock + dry-run acceptance matrix (v1.2.0)
+# WindRush multi-environment mock + dry-run acceptance matrix (v1.3.0)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PASS=0; FAIL=0
@@ -161,7 +161,8 @@ import json, sys
 cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 assert cfg["route"]["final"] == "direct"
 assert any(o["tag"].startswith("loop-") for o in cfg["outbounds"])
-assert nodes["schema_version"] == "1.2" and nodes["chain"]["enabled"] is False
+assert nodes["schema_version"] == "1.3" and nodes["chain"]["enabled"] is False
+assert nodes["protocols"] == {"ss2022": {"enabled": True, "count": 3}}  # default ss2022 only
 assert nodes["endpoints"] and nodes["endpoints"][0]["target"].startswith("http://")
 PY
 
@@ -321,12 +322,13 @@ STATUS_ENV=(PATH="$TMP/fakebin:$PATH" WR_MOCK_VIRT=kvm WR_MOCK_INIT=systemd
 env "${STATUS_ENV[@]}" ./server/windrush status --conf-dir "$SCONF" --json > "$TMP/status.json" 2>&1
 rc=$?
 [ "$rc" = "0" ] && ok "status healthy exit 0" || bad "status healthy exit 0 (got $rc)"
-pycheck "status json seven checks healthy" "$TMP/status.json" <<'PY'
+pycheck "status json eight checks healthy" "$TMP/status.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["overall"] == "healthy" and d["exit_code"] == 0
 assert set(d["checks"]) == {"runtime", "service", "listen", "probe_204",
-                            "kernel", "outbounds", "security"}
+                            "kernel", "outbounds", "protocols", "security"}
+assert d["checks"]["protocols"]["status"] == "skip"  # v1.2 config, no v1.3 protocols
 assert d["checks"]["probe_204"]["http_status"] == 204
 assert d["checks"]["outbounds"]["targets"][0]["reachable"] is True
 PY
@@ -452,6 +454,256 @@ check "share uri format + max-uses 2" bash -c \
   "[ '$rc' = 0 ] && [ \$(grep -c '^ss://' '$TMP/share5.body') = 2 ]"
 
 kill "$LISTEN_PID" "$PROBE2_PID" 2>/dev/null || true
+
+# ================= v1.3.0: ss2022 + reality + hy2 coexistence =================
+echo "== v1.3 multi-protocol =="
+O="$TMP/p1"
+run_case "p1 ss2022+reality+hy2" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 2 \
+  --protocols ss2022,reality,hy2
+pycheck "three inbounds coexist (tcp443 reality + udp443 hy2)" "$O/sing-box.json" "$O/nodes.json" <<'PY'
+import json, sys
+cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+types = [(i["type"], i["listen_port"]) for i in cfg["inbounds"]]
+assert types == [("shadowsocks", 9080), ("shadowsocks", 9081),
+                 ("vless", 443), ("hysteria2", 443)], types
+v = cfg["inbounds"][2]
+assert v["users"][0]["flow"] == "xtls-rprx-vision"
+assert v["tls"]["reality"]["handshake"]["server"] == "www.microsoft.com"
+h = cfg["inbounds"][3]
+assert h["tls"]["alpn"] == ["h3"] and h["tls"]["certificate_path"].endswith("hy2-cert.pem")
+assert nodes["schema_version"] == "1.3"
+r, hy = nodes["protocols"]["reality"], nodes["protocols"]["hysteria2"]
+assert r["enabled"] and hy["enabled"] and nodes["protocols"]["ss2022"]["count"] == 2
+assert "private_key" not in json.dumps(nodes)  # private key never in nodes.json
+assert r["placeholder"] is False and len(r["public_key"]) == 43
+assert len(r["short_id"]) == 16 and all(c in "0123456789abcdef" for c in r["short_id"])
+assert hy["self_signed"] is True and len(hy["cert_sha256"]) == 64
+PY
+check "hy2 cert+key generated 600" bash -c \
+  "[ -f '$O/hy2-cert.pem' ] && [ \"\$(stat -c %a '$O/hy2-key.pem')\" = 600 ]"
+check "hy2 pin matches openssl fingerprint" bash -c \
+  "pin=\$(python3 -c \"import json;print(json.load(open('$O/nodes.json'))['protocols']['hysteria2']['cert_sha256'])\"); \
+   fp=\$(openssl x509 -in '$O/hy2-cert.pem' -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'); \
+   [ \"\$pin\" = \"\$fp\" ]"
+check "reality pubkey + hy2 pin printed at install" bash -c \
+  "grep -q 'public_key=' '$O.log' && grep -q 'cert_sha256_pin=' '$O.log'"
+check "mihomo reality-opts + hy2 fingerprint" bash -c \
+  "grep -q 'reality-opts:' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'type: hysteria2' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'fingerprint:' '$O/client/mihomo-proxies.yaml'"
+pycheck "singbox client vless-reality + hy2" "$O/client/sing-box-client.json" <<'PY'
+import json, sys
+obs = json.load(open(sys.argv[1]))["outbounds"]
+v = [o for o in obs if o["type"] == "vless"][0]
+assert v["flow"] == "xtls-rprx-vision" and v["tls"]["reality"]["enabled"]
+assert v["tls"]["utls"]["fingerprint"] == "chrome"
+h = [o for o in obs if o["type"] == "hysteria2"][0]
+assert h["tls"]["insecure"] is True and h["tls"]["alpn"] == ["h3"]
+ut = [o for o in obs if o["type"] == "urltest"][0]
+assert len(ut["outbounds"]) == 4  # 2 ss + reality + hy2 in auto group
+PY
+check "vless + hysteria2 URIs" bash -c \
+  "grep -q '^vless://.*security=reality.*pbk=.*sid=' '$O/client/uris.txt' && \
+   grep -q '^hysteria2://.*insecure=1.*pinSHA256=' '$O/client/uris.txt'"
+check "surge/loon honestly skip reality+hy2" bash -c \
+  "grep -q '不导出' '$O/client/surge.conf' && grep -q '不导出' '$O/client/loon.conf'"
+check "flclash JS carries reality+hy2 proxies" bash -c \
+  "grep -q 'reality-opts' '$O/client/flclash-override.js' && \
+   grep -q 'hysteria2' '$O/client/flclash-override.js'"
+if command -v node >/dev/null 2>&1; then
+  check "flclash multi-protocol node --check" node --check "$O/client/flclash-override.js"
+fi
+
+# custom ports/sni + reality/hy2 only (no ss2022)
+O="$TMP/p2"
+run_case "p2 reality+hy2 only, custom sni/ports" "$O" "${MOCK_ENV[@]}" -- --mode direct \
+  --protocols reality,hy2 --reality-port 8443 --reality-sni www.apple.com --hy2-port 9443
+pycheck "no ss inbound, custom reality/hy2" "$O/sing-box.json" "$O/nodes.json" "$O/client/uris.txt" <<'PY'
+import json, sys
+cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+assert [i["type"] for i in cfg["inbounds"]] == ["vless", "hysteria2"]
+assert cfg["inbounds"][0]["listen_port"] == 8443
+assert nodes["nodes"] == [] and nodes["protocols"]["ss2022"]["enabled"] is False
+assert nodes["protocols"]["reality"]["server_name"] == "www.apple.com"
+uris = open(sys.argv[3]).read().strip().splitlines()
+assert len(uris) == 2 and uris[0].startswith("vless://") and uris[1].startswith("hysteria2://")
+assert any(e["target"].endswith(":8443") for e in nodes["endpoints"])  # reality tcp endpoint
+assert not any(":9443" in e["target"] for e in nodes["endpoints"])    # hy2 udp: no fake probe
+PY
+
+# placeholder keys: dry-run only, clearly labelled
+O="$TMP/p3"
+run_case "p3 placeholder keypair (no keygen available)" "$O" "${MOCK_ENV[@]}" WR_MOCK_NO_KEYGEN=1 \
+  -- --mode direct --count 1 --protocols ss2022,reality
+check "placeholder labelled in nodes + log + yaml" bash -c \
+  "grep -q '\"placeholder\": true' '$O/nodes.json' && grep -q PLACEHOLDER '$O.log' && \
+   grep -q '占位密钥' '$O/client/mihomo-proxies.yaml'"
+check "hy2 without openssl or cert: honest error" bash -c \
+  "! env ${MOCK_ENV[*]} WR_MOCK_NO_OPENSSL=1 bash server/install.sh --dry-run \
+     --out-dir '$TMP/pbad0' --mode direct --protocols hy2 >'$TMP/pbad0.log' 2>&1 && \
+   grep -q 'openssl not found' '$TMP/pbad0.log'"
+
+# user-provided TLS cert for hy2
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+  -subj "/CN=example.com" -keyout "$TMP/user-key.pem" -out "$TMP/user-cert.pem" >/dev/null 2>&1
+O="$TMP/p4"
+run_case "p4 hy2 with user cert" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 1 \
+  --protocols ss2022,hy2 --tls-cert "$TMP/user-cert.pem" --tls-key "$TMP/user-key.pem"
+pycheck "user cert used, not self-signed" "$O/sing-box.json" "$O/nodes.json" <<'PY'
+import json, sys
+cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+h = [i for i in cfg["inbounds"] if i["type"] == "hysteria2"][0]
+assert h["tls"]["certificate_path"].endswith("user-cert.pem")
+hy = nodes["protocols"]["hysteria2"]
+assert hy["self_signed"] is False and hy["insecure"] is False and len(hy["cert_sha256"]) == 64
+PY
+check "no self-signed files when user cert given" bash -c "[ ! -f '$O/hy2-cert.pem' ]"
+
+# port conflicts + bad inputs
+check "reality port = ss port rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/pbad1' \
+     --mode direct --count 2 --protocols ss2022,reality --reality-port 9081 \
+     >'$TMP/pbad1.log' 2>&1 && grep -q 'port conflict' '$TMP/pbad1.log'"
+check "hy2 udp port = ss udp port rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/pbad2' \
+     --mode direct --count 1 --protocols ss2022,hy2 --hy2-port 9080 \
+     >'$TMP/pbad2.log' 2>&1 && grep -q 'port conflict' '$TMP/pbad2.log'"
+check "bad protocol rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/pbad3' \
+     --mode direct --protocols ss2022,trojan >'$TMP/pbad3.log' 2>&1 && \
+   grep -q 'bad --protocols' '$TMP/pbad3.log'"
+check "bad reality sni rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/pbad4' \
+     --mode direct --protocols reality --reality-sni 'not a domain' \
+     >'$TMP/pbad4.log' 2>&1 && grep -q 'bad --reality-sni' '$TMP/pbad4.log'"
+check "tls-cert without tls-key rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/pbad5' \
+     --mode direct --protocols hy2 --tls-cert '$TMP/user-cert.pem' \
+     >'$TMP/pbad5.log' 2>&1 && grep -q 'must be given together' '$TMP/pbad5.log'"
+
+# chain coexistence: reality/hy2 traffic also chains to remotes
+O="$TMP/p5"
+run_case "p5 multi-protocol + remote chain" "$O" "${MOCK_ENV[@]}" -- --mode relay --count 2 \
+  --protocols ss2022,reality,hy2 \
+  --remote-target "ss2022://2022-blake3-aes-128-gcm:REMOTESECRET1@198.51.100.7:443#jp-1" \
+  --keep-local-direct
+pycheck "chain final + keep-local ss only" "$O/sing-box.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["route"]["final"] == "jp-1"
+assert {"inbound": "windrush-9080", "outbound": "direct"} in cfg["route"]["rules"]
+assert [i["type"] for i in cfg["inbounds"]] == ["shadowsocks", "shadowsocks", "vless", "hysteria2"]
+PY
+
+# keep-credentials reuses reality identity + hy2 password/cert
+PCONF="$TMP/pconf"; mkdir -p "$PCONF"
+cp "$TMP/p1/credentials.txt" "$TMP/p1/hy2-cert.pem" "$TMP/p1/hy2-key.pem" "$PCONF/"
+O="$TMP/p6"
+run_case "p6 keep credentials" "$O" "${MOCK_ENV[@]}" WINDRUSH_CONF_DIR="$PCONF" \
+  -- --mode direct --count 2 --protocols ss2022,reality,hy2 --keep-credentials
+check "hy2 cert+pin reused on upgrade" bash -c \
+  "cmp -s '$TMP/p1/hy2-cert.pem' '$O/hy2-cert.pem'"
+check "reality uuid + hy2 password kept on upgrade" bash -c \
+  "diff <(grep -E '^(reality_uuid|reality_public_key|hy2_password)=' '$TMP/p1/credentials.txt') \
+        <(grep -E '^(reality_uuid|reality_public_key|hy2_password)=' '$O/credentials.txt')"
+
+# gen_clients compat: v1.2 nodes.json (no protocols) still renders ss-only
+python3 - "$TMP/p1/nodes.json" "$TMP/nodes-v12.json" <<'PY'
+import json, sys
+n = json.load(open(sys.argv[1]))
+n.pop("protocols", None); n["schema_version"] = "1.2"
+json.dump(n, open(sys.argv[2], "w"))
+PY
+check "v1.2 nodes.json renders ss-only" bash -c \
+  "python3 server/lib/gen_clients.py '$TMP/nodes-v12.json' '$TMP/client-v12' >/dev/null && \
+   ! grep -q 'vless://' '$TMP/client-v12/uris.txt'"
+
+echo "== v1.3 status/share protocols =="
+# status: hy2 UDP listen + reality completeness, desensitized
+Q=$((29000 + $$ % 5000))
+QCONF="$TMP/qconf"; mkdir -p "$QCONF"
+cp "$TMP/p1/hy2-cert.pem" "$TMP/p1/hy2-key.pem" "$QCONF/"
+python3 - "$QCONF" "$Q" <<'PY'
+import json, os, sys
+conf, q = sys.argv[1], int(sys.argv[2])
+cfg = {"log": {"level": "warn"},
+       "inbounds": [
+           {"type": "vless", "tag": "windrush-reality", "listen": "::", "listen_port": q,
+            "users": [{"uuid": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision"}],
+            "tls": {"enabled": True, "server_name": "www.microsoft.com",
+                    "reality": {"enabled": True, "private_key": "REALITYPRIVSECRET",
+                                "short_id": ["abcd1234"],
+                                "handshake": {"server": "www.microsoft.com", "server_port": 443}}}},
+           {"type": "hysteria2", "tag": "windrush-hy2", "listen": "::", "listen_port": q + 1,
+            "users": [{"password": "HY2SECRET"}],
+            "tls": {"enabled": True, "server_name": "windrush.local", "alpn": ["h3"],
+                    "certificate_path": os.path.join(conf, "hy2-cert.pem"),
+                    "key_path": os.path.join(conf, "hy2-key.pem")}}],
+       "outbounds": [{"type": "direct", "tag": "direct"}],
+       "route": {"rules": [], "final": "direct"}}
+nodes = {"schema_version": "1.3", "version": "1.3.0", "mode": "direct", "host": "127.0.0.1",
+         "probe_port": 0, "probe_path": "/generate_204", "udp": True, "nodes": [],
+         "protocols": {"ss2022": {"enabled": False, "count": 0},
+                       "reality": {"enabled": True, "name": "reality", "port": q,
+                                   "uuid": "11111111-2222-3333-4444-555555555555",
+                                   "public_key": "PUBKEY", "short_id": "abcd1234",
+                                   "server_name": "www.microsoft.com", "placeholder": False},
+                       "hysteria2": {"enabled": True, "name": "hy2", "port": q + 1,
+                                     "password": "HY2SECRET", "server_name": "windrush.local",
+                                     "cert_sha256": "ab" * 32, "self_signed": True,
+                                     "insecure": True}},
+         "chain": {"enabled": False, "remotes": []}, "endpoints": []}
+for name, doc in (("sing-box.json", cfg), ("nodes.json", nodes)):
+    path = os.path.join(conf, name)
+    json.dump(doc, open(path, "w")); os.chmod(path, 0o600)
+PY
+python3 -c "
+import socket, time, sys
+q = int(sys.argv[1])
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t.bind(('127.0.0.1', q)); t.listen(5)
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', q + 1))
+time.sleep(60)
+" "$Q" & QLISTEN_PID=$!
+"$TMP/procbin/sing-box" 60 & QFAKE_PID=$!
+sleep 1
+env "${STATUS_ENV[@]}" ./server/windrush status --conf-dir "$QCONF" --json > "$TMP/qstatus.json" 2>&1
+rc=$?
+[ "$rc" = "0" ] && ok "status v1.3 healthy exit 0" || bad "status v1.3 healthy exit 0 (got $rc)"
+pycheck "status udp listen + protocols complete" "$TMP/qstatus.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+ports = {(p["proto"], p["listening"]) for p in d["checks"]["listen"]["ports"]}
+assert ("tcp", True) in ports and ("udp", True) in ports, ports
+pr = d["checks"]["protocols"]
+assert pr["status"] == "ok" and pr["reality"]["private_key_present"] is True
+assert pr["hysteria2"]["cert_present"] and pr["hysteria2"]["cert_sha256_pin"]
+PY
+check "status never prints reality/hy2 secrets" bash -c \
+  "! grep -q 'REALITYPRIVSECRET\\|HY2SECRET' '$TMP/qstatus.json'"
+kill "$QFAKE_PID" "$QLISTEN_PID" 2>/dev/null || true
+
+# share carries reality+hy2 in uri and clash formats
+start_share_q() {
+  ./server/windrush share --conf-dir "$QCONF" --local-only --port 0 --ttl 30 --no-qr "$@" \
+    > "$TMP/qshare.log" 2>&1 &
+  SHARE_PID=$!; SHARE_URL=""
+  for _ in $(seq 1 50); do
+    SHARE_URL="$(grep -o 'http://[^ ]*/s/[^ ]*' "$TMP/qshare.log" 2>/dev/null | head -n1 || true)"
+    [ -n "$SHARE_URL" ] && break; sleep 0.1
+  done
+}
+start_share_q --format uri
+curl -s "$SHARE_URL" > "$TMP/qshare.body"
+wait_exit "$SHARE_PID"
+check "share uri has vless + hysteria2 (protocols-only ok)" bash -c \
+  "grep -q '^vless://' '$TMP/qshare.body' && grep -q '^hysteria2://.*pinSHA256=' '$TMP/qshare.body'"
+start_share_q --format clash
+curl -s "$SHARE_URL" > "$TMP/qshare2.body"
+wait_exit "$SHARE_PID"
+check "share clash has vless + hysteria2" bash -c \
+  "grep -q 'type: vless' '$TMP/qshare2.body' && grep -q 'type: hysteria2' '$TMP/qshare2.body'"
+
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

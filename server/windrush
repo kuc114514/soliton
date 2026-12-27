@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""风驰 WindRush CLI (v1.2): status / check / share. Python3 stdlib only.
+"""风驰 WindRush CLI (v1.3): status / check / share. Python3 stdlib only.
 
   windrush status [--json] [--conf-dir DIR]
-      Seven read-only health checks. Exit 0 healthy / 2 degraded /
+      Eight read-only health checks (incl. v1.3 protocols: UDP listen for
+      Hysteria2, Reality field completeness). Exit 0 healthy / 2 degraded /
       1 unhealthy / 64 usage error. Never prints any password.
   windrush check [--endpoint TARGET ...] [--endpoints-file FILE]
                  [--timeout SEC] [--json] [--conf-dir DIR]
@@ -98,22 +99,27 @@ def http204_probe(url, timeout):
         return False, None, None, "timeout" if isinstance(e, (socket.timeout, TimeoutError)) else type(e).__name__
 
 
-def listening_ports():
-    """Set of TCP ports in LISTEN state, from /proc/net/tcp{,6} (no ss dep)."""
+def listening_ports(proto="tcp"):
+    """Set of ports in LISTEN state for tcp/udp, from /proc/net/* (no ss dep).
+
+    TCP LISTEN state is 0A; a bound unconnected UDP socket shows state 07.
+    """
+    want_state = "0A" if proto == "tcp" else "07"
     ports = set()
-    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    for path in (f"/proc/net/{proto}", f"/proc/net/{proto}6"):
         try:
             with open(path, encoding="utf-8") as f:
                 next(f, None)
                 for line in f:
                     fields = line.split()
-                    if len(fields) > 3 and fields[3] == "0A":  # LISTEN
+                    if len(fields) > 3 and fields[3] == want_state:
                         ports.add(int(fields[1].rsplit(":", 1)[1], 16))
         except OSError:
             continue
     if not ports and shutil.which("ss"):
         try:
-            out = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=5).stdout
+            flag = "-tln" if proto == "tcp" else "-uln"
+            out = subprocess.run(["ss", flag], capture_output=True, text=True, timeout=5).stdout
             for line in out.splitlines():
                 for tok in line.split():
                     if ":" in tok and tok.rsplit(":", 1)[1].isdigit():
@@ -288,18 +294,20 @@ def cmd_status(args):
             svc["status"] = "ok"
     checks["service"] = svc
 
-    # listen: inbound ports + probe port
-    want = []
+    # listen: inbound ports (hysteria2 = UDP, others TCP) + probe port
+    want = []  # (port, proto)
     if cfg:
         for ib in cfg.get("inbounds", []):
             if isinstance(ib, dict) and ib.get("listen_port"):
-                want.append(int(ib["listen_port"]))
+                proto = "udp" if ib.get("type") == "hysteria2" else "tcp"
+                want.append((int(ib["listen_port"]), proto))
     probe_port = int((nodes or {}).get("probe_port") or 0)
     probe_path = (nodes or {}).get("probe_path") or "/generate_204"
     if probe_port:
-        want.append(probe_port)
-    listening = listening_ports()
-    ports_info = [{"port": p, "proto": "tcp", "listening": p in listening} for p in want]
+        want.append((probe_port, "tcp"))
+    listening = {"tcp": listening_ports("tcp"), "udp": listening_ports("udp")}
+    ports_info = [{"port": p, "proto": proto, "listening": p in listening[proto]}
+                  for p, proto in want]
     if not want:
         checks["listen"] = {"status": "skip", "ports": []}
     else:
@@ -372,6 +380,56 @@ def cmd_status(args):
             "up": up, "total": len(targets),
         }
 
+    # protocols (v1.3): Reality field completeness + hy2 cert presence.
+    # Whitelist booleans only - key/password values never enter the output.
+    proto_meta = (nodes or {}).get("protocols") or {}
+    inbounds = {ib.get("type"): ib for ib in (cfg or {}).get("inbounds", [])
+                if isinstance(ib, dict)}
+    if not proto_meta and "vless" not in inbounds and "hysteria2" not in inbounds:
+        checks["protocols"] = {"status": "skip", "note": "no v1.3 protocols configured"}
+    else:
+        info = {}
+        status = "ok"
+        r_meta = proto_meta.get("reality") or {}
+        if r_meta.get("enabled") or "vless" in inbounds:
+            ib = inbounds.get("vless") or {}
+            reality_cfg = ((ib.get("tls") or {}).get("reality") or {})
+            fields = {
+                "uuid": bool(r_meta.get("uuid") or (ib.get("users") or [{}])[0].get("uuid")),
+                "public_key": bool(r_meta.get("public_key")),
+                "short_id": bool(r_meta.get("short_id") or reality_cfg.get("short_id")),
+                "server_name": bool(r_meta.get("server_name")
+                                    or (ib.get("tls") or {}).get("server_name")),
+                "private_key_present": bool(reality_cfg.get("private_key")),
+                "placeholder": bool(r_meta.get("placeholder")),
+            }
+            info["reality"] = fields
+            if fields["placeholder"]:
+                status = "warn"
+                info["reality"]["note"] = "placeholder keys (dry-run); reinstall with sing-box/openssl"
+            elif not all(v for k, v in fields.items() if k != "placeholder"):
+                status = "fail"
+        h_meta = proto_meta.get("hysteria2") or {}
+        if h_meta.get("enabled") or "hysteria2" in inbounds:
+            ib = inbounds.get("hysteria2") or {}
+            tls_cfg = ib.get("tls") or {}
+            cert_path, key_path = tls_cfg.get("certificate_path"), tls_cfg.get("key_path")
+            fields = {
+                "password_present": bool(h_meta.get("password")
+                                         or (ib.get("users") or [{}])[0].get("password")),
+                "cert_present": bool(cert_path and os.path.isfile(cert_path)),
+                "key_present": bool(key_path and os.path.isfile(key_path)),
+                "cert_sha256_pin": bool(h_meta.get("cert_sha256")),
+                "self_signed": bool(h_meta.get("self_signed")),
+            }
+            info["hysteria2"] = fields
+            if not (fields["password_present"] and fields["cert_present"]
+                    and fields["key_present"]):
+                status = "fail"
+            elif not fields["cert_sha256_pin"] and status == "ok":
+                status = "warn"
+        checks["protocols"] = {"status": status, **info}
+
     # security: config permissions + stale share processes
     def mode_of(path):
         try:
@@ -400,7 +458,7 @@ def cmd_status(args):
     if checks["outbounds"].get("mode") == "chain":
         mode_name = f"{mode_name}-chain"
     result = {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "overall": overall, "exit_code": code, "mode": mode_name, "checks": checks,
     }
@@ -430,7 +488,7 @@ def _status_detail(name, c):
             return c["error"]
         return f"pid={c['pid']} rss_kb={c['rss_kb']} config_valid={c['config_valid']}"
     if name == "listen":
-        return " ".join(f"{p['port']}:{'up' if p['listening'] else 'DOWN'}" for p in c["ports"]) or "no ports configured"
+        return " ".join(f"{p['proto']}/{p['port']}:{'up' if p['listening'] else 'DOWN'}" for p in c["ports"]) or "no ports configured"
     if name == "probe_204":
         return f"http={c['http_status']} rtt_ms={c['rtt_ms']}" if c["status"] != "skip" else "not configured"
     if name == "kernel":
@@ -441,6 +499,21 @@ def _status_detail(name, c):
         return " ".join(f"{t['tag']}={'up' if t['reachable'] else 'DOWN'}"
                         f"({t['rtt_ms']}ms)" if t["reachable"] else f"{t['tag']}=DOWN({t['error']})"
                         for t in c["targets"])
+    if name == "protocols":
+        if c["status"] == "skip":
+            return c.get("note", "not configured")
+        parts = []
+        if "reality" in c:
+            r = c["reality"]
+            parts.append("reality=" + ("PLACEHOLDER" if r["placeholder"] else
+                                       "complete" if all(v for k, v in r.items()
+                                                          if k not in ("placeholder", "note"))
+                                       else "INCOMPLETE"))
+        if "hysteria2" in c:
+            h = c["hysteria2"]
+            parts.append("hy2=" + ("cert+pin ok" if h["cert_present"] and h["cert_sha256_pin"]
+                                   else "cert/pin missing"))
+        return " ".join(parts) or "ss2022 only"
     if name == "security":
         return f"config_mode={c['config_mode']} nodes_mode={c['nodes_mode']} stale_share={c['stale_share_procs']}"
     return ""
@@ -522,7 +595,7 @@ def cmd_check(args):
     up = sum(1 for r in results if r["status"] == "up")
     code = EXIT_OK if up == len(results) else (EXIT_DEGRADED if up else EXIT_UNHEALTHY)
     if args.json:
-        print(json.dumps({"schema_version": "1.2", "up_count": up,
+        print(json.dumps({"schema_version": "1.3", "up_count": up,
                           "total_count": len(results), "exit_code": code,
                           "results": results}, ensure_ascii=False, indent=2))
     else:
@@ -542,6 +615,10 @@ def render_share(nodes, fmt):
     host = nodes.get("host") or "__VPS_IP__"
     udp = nodes.get("udp", True)
     entries = nodes.get("nodes") or []
+    proto = nodes.get("protocols") or {}
+    reality = proto.get("reality") if (proto.get("reality") or {}).get("enabled") else None
+    hy2 = proto.get("hysteria2") if (proto.get("hysteria2") or {}).get("enabled") else None
+    names = [n["name"] for n in entries] + [x["name"] for x in (reality, hy2) if x]
     if fmt == "uri":
         lines = []
         for n in entries:
@@ -550,6 +627,23 @@ def render_share(nodes, fmt):
             ).decode().rstrip("=")
             lines.append(f"ss://{userinfo}@{fmt_host(host)}:{n['port']}"
                          f"#{urllib.parse.quote(n['name'], safe='')}")
+        if reality:
+            q = urllib.parse.urlencode({
+                "encryption": "none", "flow": reality.get("flow", "xtls-rprx-vision"),
+                "security": "reality", "sni": reality["server_name"],
+                "fp": reality.get("fingerprint", "chrome"),
+                "pbk": reality["public_key"], "sid": reality["short_id"], "type": "tcp"})
+            lines.append(f"vless://{reality['uuid']}@{fmt_host(host)}:{reality['port']}?{q}"
+                         f"#{urllib.parse.quote(reality['name'], safe='')}")
+        if hy2:
+            params = {"sni": hy2["server_name"]}
+            if hy2.get("insecure"):
+                params["insecure"] = "1"
+            if hy2.get("cert_sha256"):
+                params["pinSHA256"] = hy2["cert_sha256"]
+            lines.append(f"hysteria2://{urllib.parse.quote(hy2['password'], safe='')}"
+                         f"@{fmt_host(host)}:{hy2['port']}/?{urllib.parse.urlencode(params)}"
+                         f"#{urllib.parse.quote(hy2['name'], safe='')}")
         return ("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8"
     if fmt == "singbox":
         outbounds = []
@@ -563,11 +657,30 @@ def render_share(nodes, fmt):
             if not udp:
                 ob["network"] = "tcp"
             outbounds.append(ob)
-        if len(entries) > 1:
+        if reality:
+            outbounds.append({
+                "type": "vless", "tag": reality["name"], "server": host,
+                "server_port": reality["port"], "uuid": reality["uuid"],
+                "flow": reality.get("flow", "xtls-rprx-vision"),
+                "tls": {"enabled": True, "server_name": reality["server_name"],
+                        "utls": {"enabled": True,
+                                 "fingerprint": reality.get("fingerprint", "chrome")},
+                        "reality": {"enabled": True,
+                                    "public_key": reality["public_key"],
+                                    "short_id": reality["short_id"]}}})
+        if hy2:
+            tls = {"enabled": True, "server_name": hy2["server_name"],
+                   "alpn": hy2.get("alpn", ["h3"])}
+            if hy2.get("insecure"):
+                tls["insecure"] = True
+            outbounds.append({
+                "type": "hysteria2", "tag": hy2["name"], "server": host,
+                "server_port": hy2["port"], "password": hy2["password"], "tls": tls})
+        if len(names) > 1:
             probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
                      if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
             outbounds.insert(0, {"type": "urltest", "tag": "windrush-auto",
-                                 "outbounds": [n["name"] for n in entries],
+                                 "outbounds": names,
                                  "url": probe, "interval": "3m", "tolerance": 50})
         doc = {"_comment": "WindRush one-time share (sing-box outbounds)", "outbounds": outbounds}
         return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode(), "application/json"
@@ -585,10 +698,37 @@ def render_share(nodes, fmt):
             "    tfo: true",
             "    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }",
         ]
-    if len(entries) > 1:
+    if reality:
+        lines += [
+            f"  - name: {json.dumps(reality['name'], ensure_ascii=False)}",
+            "    type: vless",
+            f"    server: {json.dumps(host)}",
+            f"    port: {reality['port']}",
+            f"    uuid: {json.dumps(reality['uuid'])}",
+            "    network: tcp", "    tls: true", "    udp: true",
+            f"    flow: {reality.get('flow', 'xtls-rprx-vision')}",
+            f"    servername: {json.dumps(reality['server_name'])}",
+            f"    reality-opts: {{ public-key: {json.dumps(reality['public_key'])}, short-id: {json.dumps(reality['short_id'])} }}",
+            f"    client-fingerprint: {reality.get('fingerprint', 'chrome')}",
+        ]
+    if hy2:
+        lines += [
+            f"  - name: {json.dumps(hy2['name'], ensure_ascii=False)}",
+            "    type: hysteria2",
+            f"    server: {json.dumps(host)}",
+            f"    port: {hy2['port']}",
+            f"    password: {json.dumps(hy2['password'])}",
+            f"    sni: {json.dumps(hy2['server_name'])}",
+            f"    alpn: [{', '.join(hy2.get('alpn', ['h3']))}]",
+        ]
+        if hy2.get("insecure"):
+            lines.append("    skip-cert-verify: true")
+        if hy2.get("cert_sha256"):
+            lines.append(f"    fingerprint: {json.dumps(hy2['cert_sha256'])}")
+    if len(names) > 1:
         probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
                  if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
-        names = ", ".join(json.dumps(n["name"], ensure_ascii=False) for n in entries)
+        names = ", ".join(json.dumps(n, ensure_ascii=False) for n in names)
         lines += [
             "proxy-groups:",
             '  - name: "⚡ 风驰自动优选"',
@@ -619,7 +759,9 @@ def cmd_share(args):
     except Exception:  # noqa: BLE001
         print(f"[ERR] cannot read {nodes_path}; run install first or pass --conf-dir", file=sys.stderr)
         return EXIT_UNHEALTHY
-    if not nodes.get("nodes"):
+    _proto = nodes.get("protocols") or {}
+    if not nodes.get("nodes") and not ((_proto.get("reality") or {}).get("enabled")
+                                       or (_proto.get("hysteria2") or {}).get("enabled")):
         print("[ERR] nodes.json has no nodes to share", file=sys.stderr)
         return EXIT_UNHEALTHY
     body, content_type = render_share(nodes, args.format)
@@ -745,10 +887,10 @@ def cmd_share(args):
 
 def main(argv=None):
     p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share")
-    p.add_argument("--version", action="version", version="windrush 1.2.0")
+    p.add_argument("--version", action="version", version="windrush 1.3.0")
     sub = p.add_subparsers(dest="cmd")
 
-    ps = sub.add_parser("status", help="seven-item health check (never prints passwords)")
+    ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")
     ps.add_argument("--json", action="store_true")
     ps.add_argument("--conf-dir", default=conf_dir_default())
     ps.set_defaults(fn=cmd_status)
