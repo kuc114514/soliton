@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于风驰 WindRush v1.3.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/扫码 CLI。
+> 适用于风驰 WindRush v2.0.0：全环境自适应 + 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + Hy2 调优/SRS 分流 + `windrush` 体检/扫码 CLI。
 
 ## 你需要什么
 
@@ -87,6 +87,18 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2
 
 Reality 走 TCP/443（伪装目标站默认 `www.microsoft.com`，可 `--reality-sni` 换），Hy2 走 UDP/443（自签证书，安装时打印 SHA256 pin，客户端配置已带 pin 校验）。安全组放行 443/tcp + 443/udp。客户端文件里三协议节点都有（Surge/Loon/QX 除外，文件内明说），选节点时哪个快用哪个。
 
+## 进阶：提速调优（v2.0）
+
+```bash
+sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
+  --hy2-up-mbps 80 --hy2-down-mbps 180 --hy2-port-hop 20000-30000 --srs-routing on
+```
+
+- `--hy2-up-mbps/--hy2-down-mbps`：Hy2 brutal 带宽，填**你客户端**真实上/下行的 **80–90%**（如宽带上行 100M 填 80）。**填虚高反降速**，拿不准就不填。
+- `--hy2-port-hop 20000-30000`：UDP 端口跳跃抗 QoS。安全组放行整个 UDP 段；服务端 root 时自动加 REDIRECT（回滚 `sudo bash /etc/windrush/hy2-port-hop.sh rollback`），重启后需重跑 `apply`。
+- `--srs-routing on`：sing-box 客户端国内直连分流 + fakeip DNS（DoH 占位可改）；mihomo 文件内有 GEOSITE/GEOIP 片段待合并。
+- 高丢包线路加 `--client-mux off --remote-mux off` 关复用防队头阻塞；正常线路保持默认开。
+
 ## 常见问题
 
 | 现象 | 处理 |
@@ -106,3 +118,6 @@ Reality 走 TCP/443（伪装目标站默认 `www.microsoft.com`，可 `--reality
 | SS2022 被干扰/连不上 | 重装加 `--protocols ss2022,reality,hy2`，客户端切 Reality 节点；安全组放行 443/tcp |
 | Reality 也连不上 | 换伪装目标站：`--reality-sni <支持TLS1.3+H2的域名>` 重装 |
 | Hy2 连不上 | 查安全组 443/udp 是否放行；运营商封 UDP 时改 `--hy2-port` 或只用 Reality |
+| Hy2 开了 brutal 反而变慢 | 带宽填虚高了：改填真实带宽 80–90%，或去掉 `--hy2-*-mbps` 走 BBR 自动 |
+| 端口跳跃不生效 | 查安全组是否放行整个 UDP 段；无 root 安装时手动 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；重启后需重跑 apply |
+| 高丢包时网页卡死 | 重装加 `--client-mux off --remote-mux off`，或切 Hy2 节点 |

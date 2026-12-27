@@ -26,6 +26,7 @@ echo "upgrading: $OLD_VER -> $NEW_VER"
 mode=relay; base_port=9080; count=""; target_base=8080; target_proto=ss
 probe_port=""; probe_path=""; public_host=""; public_port=""; no_udp=0; remote_enabled=0
 protocols=""; reality_port=""; reality_sni=""; hy2_port=""; tls_cert=""; tls_key=""
+hy2_up_mbps=""; hy2_down_mbps=""; hy2_port_hop=""; srs_routing=""; client_mux=""
 if [ -f "$CONF_DIR/config.env" ]; then
   # shellcheck disable=SC1091
   . "$CONF_DIR/config.env"
@@ -45,6 +46,12 @@ ARGS=(--mode "$mode" --port "$base_port" --target-base "$target_base" --target-p
 [ -n "$reality_sni" ] && ARGS+=(--reality-sni "$reality_sni")
 [ -n "$hy2_port" ] && ARGS+=(--hy2-port "$hy2_port")
 [ -n "$tls_cert" ] && [ -n "$tls_key" ] && ARGS+=(--tls-cert "$tls_cert" --tls-key "$tls_key")
+# v2.0: restore speed-tuning switches (hy2 brutal/port-hop, SRS routing, client mux)
+[ -n "$hy2_up_mbps" ] && ARGS+=(--hy2-up-mbps "$hy2_up_mbps")
+[ -n "$hy2_down_mbps" ] && ARGS+=(--hy2-down-mbps "$hy2_down_mbps")
+[ -n "$hy2_port_hop" ] && ARGS+=(--hy2-port-hop "$hy2_port_hop")
+[ -n "$srs_routing" ] && ARGS+=(--srs-routing "$srs_routing")
+[ -n "$client_mux" ] && ARGS+=(--client-mux "$client_mux")
 [ -n "${WINDRUSH_TARGET_PASSWORD:-}" ] && ARGS+=(--target-password "$WINDRUSH_TARGET_PASSWORD")
 
 if [ "$remote_enabled" = "1" ]; then

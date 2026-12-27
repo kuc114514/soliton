@@ -17,7 +17,7 @@ function main(config, profileName) {
   config["proxy-groups"] = config["proxy-groups"] || [];
   var original = config.proxies.filter(function (p) { return names.indexOf(p.name) === -1; });
   var nodes = NODES.map(function (n) {
-    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true } };
+    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true } : { enabled: false } };
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     return p;
   });

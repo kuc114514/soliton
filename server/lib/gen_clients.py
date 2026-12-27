@@ -3,7 +3,9 @@
 
 Accepts v1.1 nodes.json (no schema_version/chain/endpoints), v1.2
 (schema_version "1.2" with chain/endpoints) and v1.3 (schema_version "1.3"
-with protocols: ss2022 entries + optional VLESS-Reality / Hysteria2 nodes).
+with protocols: ss2022 entries + optional VLESS-Reality / Hysteria2 nodes)
+and v2.0 (schema_version "2.0": client_mux / srs_routing switches, hy2
+brutal up_mbps/down_mbps + port_hop). Old nodes.json renders as before.
 With multiple entry nodes, mihomo/sing-box outputs gain a url-test group.
 Surge/Loon/QX fragments do not export Reality/Hysteria2 (noted in-file).
 
@@ -32,6 +34,8 @@ def normalize(meta):
     meta.setdefault("chain", {"enabled": False, "remotes": []})
     meta.setdefault("endpoints", [])
     meta.setdefault("protocols", {})
+    meta.setdefault("client_mux", True)
+    meta.setdefault("srs_routing", False)
     for n in meta.get("nodes", []):
         n.setdefault("method", "2022-blake3-aes-128-gcm")
     return meta
@@ -91,8 +95,24 @@ def hy2_uri(host, h):
         params["pinSHA256"] = h["cert_sha256"]
     q = urllib.parse.urlencode(params)
     pw = urllib.parse.quote(h["password"], safe="")
-    return (f"hysteria2://{pw}@{fmt_host_url(host)}:{h['port']}/?{q}"
+    # port hopping rides in the authority: host:443,20000-30000
+    # (brutal bandwidth has no standard URI field; mihomo/sing-box files carry it)
+    ports = f"{h['port']},{h['port_hop']}" if h.get("port_hop") else str(h["port"])
+    return (f"hysteria2://{pw}@{fmt_host_url(host)}:{ports}/?{q}"
             f"#{urllib.parse.quote(h['name'], safe='')}")
+
+
+def hy2_mihomo_extra(h):
+    """mihomo/clash hysteria2 tuning fields (brutal + port hopping)."""
+    extra = {}
+    if h.get("up_mbps"):
+        extra["up"] = f"{h['up_mbps']} Mbps"
+    if h.get("down_mbps"):
+        extra["down"] = f"{h['down_mbps']} Mbps"
+    if h.get("port_hop"):
+        extra["ports"] = h["port_hop"]
+        extra["hop-interval"] = 30
+    return extra
 
 
 def all_uris(meta):
@@ -143,6 +163,7 @@ def render_clash_js(meta, is_verge):
             proxy["skip-cert-verify"] = True
         if h.get("cert_sha256"):
             proxy["fingerprint"] = h["cert_sha256"]
+        proxy.update(hy2_mihomo_extra(h))
         extra.append(proxy)
     extra_js = json.dumps(extra, ensure_ascii=False, indent=2)
     return f"""// ===== 风驰 WindRush v{meta['version']} 配置区 =====
@@ -150,6 +171,7 @@ var MODE = {json.dumps(meta['mode'])};
 var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
+var CLIENT_MUX = {"true" if meta["client_mux"] else "false"}; // 高丢包关 mux: install --client-mux off
 var NODES = [
 {nodes_js}
 ];
@@ -167,7 +189,7 @@ var EXTRA = {extra_js};
   config["proxy-groups"] = config["proxy-groups"] || [];
   var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
   var nodes = NODES.map(function (n) {{
-    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, tfo: true, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true }} }};
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, tfo: true, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     return p;
   }});
@@ -203,7 +225,10 @@ def render_mihomo_yaml(meta):
         lines.append(f"    password: {json.dumps(n['password'])}")
         lines.append(f"    udp: {udp_s}")
         lines.append("    tfo: true")
-        lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
+        if meta["client_mux"]:
+            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
+        else:
+            lines.append("    smux: { enabled: false }  # 高丢包关 mux（--client-mux off），避免队头阻塞")
         if meta["mode"] == "relay":
             lines.append('    dialer-proxy: "✈️ 前置中转"')
     r = reality_node(meta)
@@ -239,6 +264,13 @@ def render_mihomo_yaml(meta):
             lines.append("    skip-cert-verify: true  # 自签证书，靠下方 fingerprint pin 校验")
         if h.get("cert_sha256"):
             lines.append(f"    fingerprint: {json.dumps(h['cert_sha256'])}")
+        if h.get("up_mbps"):
+            lines.append(f'    up: "{h["up_mbps"]} Mbps"  # brutal 客户端上行，填真实带宽 80-90%，填虚高反降速')
+        if h.get("down_mbps"):
+            lines.append(f'    down: "{h["down_mbps"]} Mbps"  # brutal 客户端下行，同上')
+        if h.get("port_hop"):
+            lines.append(f'    ports: "{h["port_hop"]}"  # 端口跳跃，服务端需 REDIRECT 全段到 hy2 端口')
+            lines.append("    hop-interval: 30")
     groups = []
     if len(all_names(meta)) > 1:
         names = ", ".join(json.dumps(n, ensure_ascii=False) for n in all_names(meta))
@@ -267,6 +299,20 @@ def render_mihomo_yaml(meta):
         ]
     if groups:
         lines += ["proxy-groups:"] + groups
+    if meta["srs_routing"]:
+        final = "⚡ 风驰" if len(all_names(meta)) > 1 else all_names(meta)[0]
+        lines += [
+            "",
+            "# ===== SRS 分流片段（--srs-routing on）：国内直连、其余走风驰 =====",
+            "# 本文件是 proxies 片段，不直接覆盖你的 rules；把下面注释行取消注释",
+            "# 合并进主配置（需 geodata: geodata-mode: true 并备好 geoip/geosite 数据），",
+            "# 或用 rule-providers 订阅 .mrs 规则集后把 GEOSITE/GEOIP 换成 RULE-SET。",
+            "# rules:",
+            "#   - GEOSITE,cn,DIRECT",
+            "#   - GEOIP,cn,DIRECT,no-resolve",
+            "#   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            f"#   - MATCH,{final}",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -280,9 +326,10 @@ def render_singbox_client(meta):
             "server_port": n["port"],
             "method": n["method"],
             "password": n["password"],
-            "multiplex": {"enabled": True, "protocol": "h2mux", "max_connections": 4,
-                          "min_streams": 4, "padding": False},
         }
+        if meta["client_mux"]:
+            ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
+                               "max_connections": 4, "min_streams": 4, "padding": False}
         if not meta["udp"]:
             ob["network"] = "tcp"
         if meta["mode"] == "relay":
@@ -306,10 +353,17 @@ def render_singbox_client(meta):
                "alpn": h.get("alpn", ["h3"])}
         if h.get("insecure"):
             tls["insecure"] = True  # self-signed; pin is in nodes.json/uris
-        outbounds.append({
-            "type": "hysteria2", "tag": h["name"], "server": meta["host"],
-            "server_port": h["port"], "password": h["password"], "tls": tls,
-        })
+        ob = {"type": "hysteria2", "tag": h["name"], "server": meta["host"],
+              "server_port": h["port"], "password": h["password"], "tls": tls}
+        if h.get("up_mbps"):
+            ob["up_mbps"] = h["up_mbps"]      # brutal, client perspective
+        if h.get("down_mbps"):
+            ob["down_mbps"] = h["down_mbps"]
+        if h.get("port_hop"):
+            lo, hi = h["port_hop"].split("-", 1)
+            ob["server_ports"] = [f"{lo}:{hi}"]
+            ob["hop_interval"] = h.get("hop_interval") or "30s"
+        outbounds.append(ob)
     if len(all_names(meta)) > 1:
         names = all_names(meta)
         outbounds = [
@@ -323,6 +377,43 @@ def render_singbox_client(meta):
                     "(relay mode: define your transit outbound with tag 'transit-select')",
         "outbounds": outbounds,
     }
+    if meta["srs_routing"]:
+        final = "windrush-select" if len(all_names(meta)) > 1 else all_names(meta)[0]
+        doc["outbounds"] = outbounds + [{"type": "direct", "tag": "direct"}]
+        doc["_comment"] += ("; SRS routing on: geosite-cn/geoip-cn direct + fakeip DNS "
+                            "(sing-box >= 1.12 dns format; replace the DoH placeholder "
+                            "server below with your preferred resolver)")
+        doc["dns"] = {
+            "servers": [
+                {"type": "https", "tag": "remote-doh", "server": "dns.google",
+                 "detour": final},
+                {"type": "local", "tag": "local"},
+                {"type": "fakeip", "tag": "fakeip",
+                 "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"},
+            ],
+            "rules": [
+                {"rule_set": ["geosite-cn"], "server": "local"},
+                {"query_type": ["A", "AAAA"], "server": "fakeip"},
+            ],
+            "final": "remote-doh",
+            "strategy": "prefer_ipv4",
+        }
+        doc["route"] = {
+            "rule_set": [
+                {"type": "remote", "tag": "geosite-cn", "format": "binary",
+                 "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+                 "download_detour": final, "update_interval": "1d"},
+                {"type": "remote", "tag": "geoip-cn", "format": "binary",
+                 "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                 "download_detour": final, "update_interval": "1d"},
+            ],
+            "rules": [
+                {"ip_is_private": True, "outbound": "direct"},
+                {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"},
+            ],
+            "final": final,
+            "auto_detect_interface": True,
+        }
     return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -380,7 +471,7 @@ def render_qx(meta):
     return (
         f"# WindRush v{meta['version']} Quantumult X 说明\n"
         "# [注意] Quantumult X 当前不支持 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 与 h2mux。\n"
-        "# 如需在 QX 上使用，请等待 v2.0.0 的 Trojan / SS-AEAD 兼容入口，或在 iOS 上改用 Shadowrocket / Surge / Stash / Sing-box。\n"
+        "# Trojan 兼容入口已明确不做（协议层近天花板，理由见 README 路线图）；iOS 上请改用 Shadowrocket / Surge / Stash / Sing-box。\n"
         + extra_note(meta)
     )
 

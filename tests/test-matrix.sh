@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WindRush multi-environment mock + dry-run acceptance matrix (v1.3.0)
+# WindRush multi-environment mock + dry-run acceptance matrix (v2.0.0)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PASS=0; FAIL=0
@@ -161,7 +161,8 @@ import json, sys
 cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 assert cfg["route"]["final"] == "direct"
 assert any(o["tag"].startswith("loop-") for o in cfg["outbounds"])
-assert nodes["schema_version"] == "1.3" and nodes["chain"]["enabled"] is False
+assert nodes["schema_version"] == "2.0" and nodes["chain"]["enabled"] is False
+assert nodes["client_mux"] is True and nodes["srs_routing"] is False  # v2 defaults = v1.3 behavior
 assert nodes["protocols"] == {"ss2022": {"enabled": True, "count": 3}}  # default ss2022 only
 assert nodes["endpoints"] and nodes["endpoints"][0]["target"].startswith("http://")
 PY
@@ -471,7 +472,7 @@ assert v["users"][0]["flow"] == "xtls-rprx-vision"
 assert v["tls"]["reality"]["handshake"]["server"] == "www.microsoft.com"
 h = cfg["inbounds"][3]
 assert h["tls"]["alpn"] == ["h3"] and h["tls"]["certificate_path"].endswith("hy2-cert.pem")
-assert nodes["schema_version"] == "1.3"
+assert nodes["schema_version"] == "2.0"
 r, hy = nodes["protocols"]["reality"], nodes["protocols"]["hysteria2"]
 assert r["enabled"] and hy["enabled"] and nodes["protocols"]["ss2022"]["count"] == 2
 assert "private_key" not in json.dumps(nodes)  # private key never in nodes.json
@@ -704,6 +705,154 @@ wait_exit "$SHARE_PID"
 check "share clash has vless + hysteria2" bash -c \
   "grep -q 'type: vless' '$TMP/qshare2.body' && grep -q 'type: hysteria2' '$TMP/qshare2.body'"
 
+
+# ================= v2.0.0: hy2 tuning / SRS routing / client mux =================
+echo "== v2.0 speed tuning =="
+# defaults: no brutal, no hop, no SRS/dns, mux on (v1.3 behavior)
+pycheck "v2 defaults keep v1.3 behavior" "$TMP/p1/sing-box.json" "$TMP/p1/nodes.json" "$TMP/p1/client/sing-box-client.json" <<'PYEOF'
+import json, sys
+cfg, nodes, client = (json.load(open(f)) for f in sys.argv[1:4])
+h = [i for i in cfg["inbounds"] if i["type"] == "hysteria2"][0]
+assert "up_mbps" not in h and "down_mbps" not in h
+assert nodes["protocols"]["hysteria2"]["port_hop"] is None
+assert "dns" not in client and "route" not in client
+assert all("multiplex" in o for o in client["outbounds"] if o["type"] == "shadowsocks")
+PYEOF
+check "v2 default: no hop script, no GEOSITE snippet" bash -c \
+  "[ ! -f '$TMP/p1/hy2-port-hop.sh' ] && ! grep -q GEOSITE '$TMP/p1/client/mihomo-proxies.yaml'"
+
+O="$TMP/v1"
+run_case "v1 hy2 brutal+hop, SRS on, client-mux off" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 2 \
+  --protocols ss2022,reality,hy2 --hy2-up-mbps 80 --hy2-down-mbps 180 \
+  --hy2-port-hop 20000-30000 --srs-routing on --client-mux off
+pycheck "server inbound swaps brutal (client perspective)" "$O/sing-box.json" "$O/nodes.json" <<'PYEOF'
+import json, sys
+cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+h = [i for i in cfg["inbounds"] if i["type"] == "hysteria2"][0]
+assert h["up_mbps"] == 180 and h["down_mbps"] == 80  # server up = client down
+hy = nodes["protocols"]["hysteria2"]
+assert hy["up_mbps"] == 80 and hy["down_mbps"] == 180 and hy["port_hop"] == "20000-30000"
+assert nodes["client_mux"] is False and nodes["srs_routing"] is True
+PYEOF
+check "hop script generated, syntax ok, has apply+rollback" bash -c \
+  "bash -n '$O/hy2-port-hop.sh' && grep -q 'REDIRECT --to-ports' '$O/hy2-port-hop.sh' && \
+   grep -q 'rollback' '$O/hy2-port-hop.sh' && grep -q '20000' '$O/hy2-port-hop.sh'"
+check "dry-run honestly reports would-apply + rollback" bash -c \
+  "grep -q 'would apply REDIRECT' '$O.log' && grep -q 'rollback would be' '$O.log'"
+check "config.env records v2 switches (upgrade restore)" bash -c \
+  "grep -q '^hy2_up_mbps=80' '$O/config.env' && grep -q '^hy2_port_hop=20000-30000' '$O/config.env' && \
+   grep -q '^srs_routing=on' '$O/config.env' && grep -q '^client_mux=off' '$O/config.env'"
+pycheck "singbox client: brutal+server_ports, mux off, SRS+fakeip dns" "$O/client/sing-box-client.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+h = [o for o in doc["outbounds"] if o["type"] == "hysteria2"][0]
+assert h["up_mbps"] == 80 and h["down_mbps"] == 180
+assert h["server_ports"] == ["20000:30000"] and h["hop_interval"] == "30s"
+assert all("multiplex" not in o for o in doc["outbounds"] if o["type"] == "shadowsocks")
+tags = {r["tag"] for r in doc["route"]["rule_set"]}
+assert tags == {"geosite-cn", "geoip-cn"}
+assert all(r["url"].endswith(".srs") for r in doc["route"]["rule_set"])
+assert {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"} in doc["route"]["rules"]
+assert doc["route"]["final"] == "windrush-select"
+assert any(o["type"] == "direct" for o in doc["outbounds"])
+dns_types = {srv["type"] for srv in doc["dns"]["servers"]}
+assert dns_types == {"https", "local", "fakeip"}
+assert doc["dns"]["final"] == "remote-doh"
+PYEOF
+check "mihomo brutal/ports + smux off + GEOSITE snippet" bash -c \
+  "grep -q 'up: \"80 Mbps\"' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'down: \"180 Mbps\"' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'ports: \"20000-30000\"' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'smux: { enabled: false }' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'GEOSITE,cn,DIRECT' '$O/client/mihomo-proxies.yaml' && \
+   grep -q 'GEOIP,cn,DIRECT' '$O/client/mihomo-proxies.yaml'"
+check "URI carries port hop in authority" grep_q ":443,20000-30000/" "$O/client/uris.txt"
+check "flclash JS CLIENT_MUX=false + hy2 ports" bash -c \
+  "grep -q 'var CLIENT_MUX = false' '$O/client/flclash-override.js' && \
+   grep -q '\"ports\": \"20000-30000\"' '$O/client/flclash-override.js'"
+if command -v node >/dev/null 2>&1; then
+  check "flclash v2 node --check" node --check "$O/client/flclash-override.js"
+fi
+check "qx note: trojan explicitly not planned" grep_q "Trojan 兼容入口已明确不做" "$O/client/qx.conf"
+
+O="$TMP/v2"
+run_case "v2 hy2 only, up-only brutal" "$O" "${MOCK_ENV[@]}" -- --mode direct \
+  --protocols hy2 --hy2-up-mbps 50 --srs-routing on
+pycheck "up-only brutal, SRS final = hy2 node" "$O/sing-box.json" "$O/client/sing-box-client.json" <<'PYEOF'
+import json, sys
+cfg, client = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+h = cfg["inbounds"][0]
+assert h["down_mbps"] == 50 and "up_mbps" not in h
+assert client["route"]["final"].endswith("Hysteria2")
+PYEOF
+
+check "hy2 mbps zero rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad1' \
+     --mode direct --protocols hy2 --hy2-up-mbps 0 >'$TMP/vbad1.log' 2>&1"
+check "hy2 mbps non-numeric rejected with warning text" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad2' \
+     --mode direct --protocols hy2 --hy2-down-mbps fast >'$TMP/vbad2.log' 2>&1 && \
+   grep -q '80-90%' '$TMP/vbad2.log'"
+check "port-hop bad format rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad3' \
+     --mode direct --protocols hy2 --hy2-port-hop 20000 >'$TMP/vbad3.log' 2>&1"
+check "port-hop reversed range rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad4' \
+     --mode direct --protocols hy2 --hy2-port-hop 30000-20000 >'$TMP/vbad4.log' 2>&1 && \
+   grep -q 'START < END' '$TMP/vbad4.log'"
+check "port-hop overlapping ss2022 UDP rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad5' \
+     --mode direct --count 2 --protocols ss2022,hy2 --hy2-port-hop 9000-9100 \
+     >'$TMP/vbad5.log' 2>&1 && grep -q 'overlaps the ss2022 UDP' '$TMP/vbad5.log'"
+check "bad srs-routing / client-mux rejected" bash -c \
+  "! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad6' \
+     --srs-routing maybe >'$TMP/vbad6.log' 2>&1 && \
+   ! env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/vbad7' \
+     --client-mux maybe >'$TMP/vbad7.log' 2>&1"
+check "hy2 tuning without hy2 protocol: warn + ignore" bash -c \
+  "env ${MOCK_ENV[*]} bash server/install.sh --dry-run --out-dir '$TMP/v3' \
+     --mode direct --count 1 --hy2-up-mbps 80 --hy2-port-hop 20000-30000 \
+     >'$TMP/v3.log' 2>&1 && grep -q 'hy2 not in' '$TMP/v3.log' && [ ! -f '$TMP/v3/hy2-port-hop.sh' ]"
+
+python3 - "$TMP/v1/nodes.json" "$TMP/nodes-v13.json" <<'PYEOF'
+import json, sys
+n = json.load(open(sys.argv[1]))
+for k in ("client_mux", "srs_routing"):
+    n.pop(k, None)
+for k in ("up_mbps", "down_mbps", "port_hop", "hop_interval"):
+    n["protocols"]["hysteria2"].pop(k, None)
+n["schema_version"] = "1.3"
+json.dump(n, open(sys.argv[2], "w"))
+PYEOF
+check "v1.3 nodes.json renders (mux on, no SRS)" bash -c \
+  "python3 server/lib/gen_clients.py '$TMP/nodes-v13.json' '$TMP/client-v13' >/dev/null && \
+   grep -q 'smux: { enabled: true' '$TMP/client-v13/mihomo-proxies.yaml' && \
+   ! grep -q GEOSITE '$TMP/client-v13/mihomo-proxies.yaml'"
+
+python3 - "$QCONF/nodes.json" <<'PYEOF'
+import json, sys
+n = json.load(open(sys.argv[1]))
+n["client_mux"] = False; n["srs_routing"] = True
+n["protocols"]["hysteria2"].update({"up_mbps": 80, "down_mbps": 180,
+                                    "port_hop": "20000-30000", "hop_interval": "30s"})
+json.dump(n, open(sys.argv[1], "w"))
+PYEOF
+start_share_q --format singbox
+curl -s "$SHARE_URL" > "$TMP/vshare.body"
+wait_exit "$SHARE_PID"
+pycheck "share singbox: brutal+hop+SRS route/dns" "$TMP/vshare.body" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+h = [o for o in doc["outbounds"] if o["type"] == "hysteria2"][0]
+assert h["up_mbps"] == 80 and h["server_ports"] == ["20000:30000"]
+assert {r["tag"] for r in doc["route"]["rule_set"]} == {"geosite-cn", "geoip-cn"}
+assert doc["dns"]["final"] == "remote-doh"
+PYEOF
+start_share_q --format uri
+curl -s "$SHARE_URL" > "$TMP/vshare2.body"
+wait_exit "$SHARE_PID"
+check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
+check "windrush --version is 2.0.0" bash -c "./server/windrush --version | grep -q '2.0.0'"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

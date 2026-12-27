@@ -2,6 +2,7 @@
 var MODE = "relay"; // "relay"=经前置中转自动优选 | "direct"=直连VPS
 var VPS = "__VPS_IP__";
 var PROBE_PORT = 18080; // 仅 relay 模式使用
+var CLIENT_MUX = true; // 高丢包改 false 关 smux 防队头阻塞（v2.0 --client-mux off）
 var NODES = [
   { name: "⚡ 风驰落地", port: 9080, password: "__PASSWORD_9080__" },
   // relay 回环出口按需取消注释：
@@ -28,7 +29,7 @@ const main = (config) => {
   var nodes = [];
   for (i = 0; i < NODES.length; i++) {
     var n = NODES[i];
-    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true } };
+    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, tfo: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true } : { enabled: false } };
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     nodes.push(p);
   }

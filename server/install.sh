@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v1.3: modular orchestrator
+# 风驰 WindRush installer v2.0: modular orchestrator
 #   L0 detect -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
 # Modes: relay (transit+loopback+probe) | direct | kernel-only
 set -euo pipefail
@@ -35,6 +35,11 @@ REALITY_SNI="${WINDRUSH_REALITY_SNI:-www.microsoft.com}"
 HY2_PORT="${WINDRUSH_HY2_PORT:-443}"
 TLS_CERT="${WINDRUSH_TLS_CERT:-}"
 TLS_KEY="${WINDRUSH_TLS_KEY:-}"
+HY2_UP_MBPS="${WINDRUSH_HY2_UP_MBPS:-}"
+HY2_DOWN_MBPS="${WINDRUSH_HY2_DOWN_MBPS:-}"
+HY2_PORT_HOP="${WINDRUSH_HY2_PORT_HOP:-}"
+SRS_ROUTING="${WINDRUSH_SRS_ROUTING:-off}"
+CLIENT_MUX="${WINDRUSH_CLIENT_MUX:-on}"
 DRY_RUN=0; INTERACTIVE=0; KEEP=0
 
 usage() {
@@ -71,6 +76,20 @@ Usage: bash server/install.sh [--mode relay|direct|kernel-only] [options]
   --hy2-port N           Hysteria2 UDP port (default 443; may equal reality TCP port)
   --tls-cert F --tls-key F  existing cert for hy2 (default: openssl self-signed,
                          SHA256 pin printed; clients pin it / skip verify)
+  --hy2-up-mbps N        hy2 brutal bandwidth, CLIENT uplink Mbps (needs hy2).
+                         Fill 80-90% of your real bandwidth: inflated values
+                         make brutal over-send and SLOW you down. Unset = BBR auto
+  --hy2-down-mbps N      hy2 brutal bandwidth, CLIENT downlink Mbps (same warning)
+  --hy2-port-hop S-E     hy2 UDP port hopping range e.g. 20000-30000 (needs hy2):
+                         clients hop ports in range; server adds iptables/nft
+                         REDIRECT to --hy2-port when root+iptables/nft available,
+                         else prints the script to run manually (never fakes it)
+  --srs-routing on|off   client CN-direct routing (default off): sing-box client
+                         gets geosite-cn/geoip-cn SRS rule-sets + fakeip/DoH dns,
+                         mihomo gets a GEOSITE/GEOIP snippet to merge
+  --client-mux on|off    client-side smux/h2mux (default on). High packet loss:
+                         off avoids one lost packet stalling every multiplexed
+                         stream (head-of-line blocking); pair with --remote-mux off
   --interactive          wizard (environment summary + 2-3 questions)
   --keep-credentials     reuse existing passwords (upgrade)
   --dry-run              generate into --out-dir only, touch nothing
@@ -109,6 +128,11 @@ while [ $# -gt 0 ]; do
     --hy2-port) HY2_PORT="$2"; shift 2;;
     --tls-cert) TLS_CERT="$2"; shift 2;;
     --tls-key) TLS_KEY="$2"; shift 2;;
+    --hy2-up-mbps) HY2_UP_MBPS="$2"; shift 2;;
+    --hy2-down-mbps) HY2_DOWN_MBPS="$2"; shift 2;;
+    --hy2-port-hop) HY2_PORT_HOP="$2"; shift 2;;
+    --srs-routing) SRS_ROUTING="$2"; shift 2;;
+    --client-mux) CLIENT_MUX="$2"; shift 2;;
     --out-dir) OUT_DIR="$2"; shift 2;;
     --interactive) INTERACTIVE=1; shift;;
     --keep-credentials) KEEP=1; shift;;
@@ -122,6 +146,17 @@ case "$MODE" in relay|direct|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;;
 case "$TARGET_PROTO" in ss|socks|http) ;; *) echo "bad target-proto: $TARGET_PROTO"; exit 1;; esac
 case "$OUTBOUND_STRATEGY" in urltest|selector) ;; *) echo "bad outbound-strategy: $OUTBOUND_STRATEGY (urltest|selector)"; exit 1;; esac
 case "$REMOTE_MUX" in on|off) ;; *) echo "bad remote-mux: $REMOTE_MUX (on|off)"; exit 1;; esac
+case "$SRS_ROUTING" in on|off) ;; *) echo "bad srs-routing: $SRS_ROUTING (on|off)"; exit 1;; esac
+case "$CLIENT_MUX" in on|off) ;; *) echo "bad client-mux: $CLIENT_MUX (on|off)"; exit 1;; esac
+for _v in "$HY2_UP_MBPS" "$HY2_DOWN_MBPS"; do
+  case "$_v" in ''|*[!0-9]*) [ -z "$_v" ] || { echo "bad hy2 mbps: $_v (positive integer Mbps; fill 80-90% of real bandwidth)"; exit 1; };; esac
+done
+if [ -n "$HY2_PORT_HOP" ]; then
+  case "$HY2_PORT_HOP" in
+    [0-9]*-[0-9]*) ;;
+    *) echo "bad hy2-port-hop: $HY2_PORT_HOP (expected START-END like 20000-30000)"; exit 1;;
+  esac
+fi
 case ",$PROTOCOLS," in
   *",reality,"*|*",hy2,"*|*",hysteria2,"*)
     [ "$MODE" = "kernel-only" ] && { echo "[ERR] --protocols reality/hy2 needs relay/direct mode (kernel-only has no sing-box)"; exit 1; } ;;
@@ -204,7 +239,8 @@ fi
 export MODE BASE_PORT COUNT TARGET_BASE TARGET_PROTO TARGET_METHOD TARGET_PASSWORD TARGET_USER \
   PUBLIC_HOST PUBLIC_PORT PROBE_PORT PROBE_PATH NO_UDP VERSION \
   REMOTE_TARGETS REMOTE_TARGETS_FILE OUTBOUND_STRATEGY REMOTE_MUX URLTEST_URL KEEP_LOCAL_DIRECT \
-  PROTOCOLS REALITY_PORT REALITY_SNI HY2_PORT TLS_CERT TLS_KEY
+  PROTOCOLS REALITY_PORT REALITY_SNI HY2_PORT TLS_CERT TLS_KEY \
+  HY2_UP_MBPS HY2_DOWN_MBPS HY2_PORT_HOP SRS_ROUTING CLIENT_MUX
 OLD_CREDS_FILE=""
 [ "$KEEP" = "1" ] && [ -f "$WR_CONF_DIR/credentials.txt" ] && OLD_CREDS_FILE="$WR_CONF_DIR/credentials.txt"
 export OLD_CREDS_FILE
@@ -231,10 +267,40 @@ reality_sni=$REALITY_SNI
 hy2_port=$HY2_PORT
 tls_cert=$TLS_CERT
 tls_key=$TLS_KEY
+hy2_up_mbps=$HY2_UP_MBPS
+hy2_down_mbps=$HY2_DOWN_MBPS
+hy2_port_hop=$HY2_PORT_HOP
+srs_routing=$SRS_ROUTING
+client_mux=$CLIENT_MUX
 remote_enabled=$([ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ] && echo 1 || echo 0)
 version=$VERSION
 EOF
   chmod 600 "$1"
+}
+
+wr_apply_port_hop() {
+  # $1 = conf/out dir containing hy2-port-hop.sh (generated by singbox.sh)
+  [ -n "$HY2_PORT_HOP" ] || return 0
+  case ",$PROTOCOLS," in *",hy2,"*|*",hysteria2,"*) ;; *) return 0;; esac
+  local script="$1/hy2-port-hop.sh"
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] port hopping: would apply REDIRECT udp/$HY2_PORT_HOP -> udp/$HY2_PORT via $script"
+    echo "[dry-run] rollback would be: sudo bash $script rollback (rules are not persistent across reboot)"
+    return 0
+  fi
+  if [ "$WR_IS_ROOT" = "1" ] && { command -v iptables >/dev/null 2>&1 || command -v nft >/dev/null 2>&1; }; then
+    if bash "$script" apply; then
+      echo "port hopping active: udp/$HY2_PORT_HOP -> udp/$HY2_PORT"
+      echo "rollback: sudo bash $script rollback (re-run apply after reboot; rules are not persistent)"
+    else
+      echo "[WARN] port-hop REDIRECT apply failed; clients will hop ports but nothing redirects them." >&2
+      echo "[WARN] fix manually: sudo bash $script apply   (or reinstall without --hy2-port-hop)" >&2
+    fi
+  else
+    echo "[WARN] port hopping requested but not applied: needs root + iptables/nft (root=$WR_IS_ROOT)." >&2
+    echo "[WARN] client configs already hop udp/$HY2_PORT_HOP; run as root to enable: sudo bash $script apply" >&2
+    echo "[WARN] rollback after applying: sudo bash $script rollback" >&2
+  fi
 }
 
 gen_all_clients() {
@@ -248,6 +314,7 @@ if [ "$DRY_RUN" = "1" ]; then
   wr_write_sysctl "$OUT_DIR/99-windrush.conf"
   if [ "$MODE" != "kernel-only" ]; then
     wr_build_singbox "$OUT_DIR/sing-box.json" "$OUT_DIR/credentials.txt" "$OUT_DIR/nodes.json"
+    wr_apply_port_hop "$OUT_DIR"
     gen_all_clients "$OUT_DIR/nodes.json" "$OUT_DIR/client"
     wr_write_service_files "$OUT_DIR/service" "${WR_BIN_DIR}/sing-box" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
   fi
@@ -279,6 +346,7 @@ wr_ensure_singbox
 export WR_SINGBOX_BIN
 mkdir -p "$WR_CONF_DIR/client"
 wr_build_singbox "$WR_CONF_DIR/sing-box.json" "$WR_CONF_DIR/credentials.txt" "$WR_CONF_DIR/nodes.json"
+wr_apply_port_hop "$WR_CONF_DIR"
 "$WR_SINGBOX_BIN" check -c "$WR_CONF_DIR/sing-box.json"
 gen_all_clients "$WR_CONF_DIR/nodes.json" "$WR_CONF_DIR/client"
 cp "$SCRIPT_DIR/probe204.py" "$WR_CONF_DIR/probe204.py"
@@ -296,6 +364,9 @@ ls "$WR_CONF_DIR/client" | sed 's/^/  /'
 wr_firewall_hint "${BASE_PORT}:$((BASE_PORT + COUNT - 1))" "$PROBE_PORT"
 case ",$PROTOCOLS," in *",reality,"*) echo "防火墙/安全组另放行: ${REALITY_PORT}/tcp (Reality)";; esac
 case ",$PROTOCOLS," in *",hy2,"*|*",hysteria2,"*) echo "防火墙/安全组另放行: ${HY2_PORT}/udp (Hysteria2)";; esac
+[ -n "$HY2_PORT_HOP" ] && echo "防火墙/安全组另放行: ${HY2_PORT_HOP}/udp (Hysteria2 端口跳跃全段)"
+[ "$SRS_ROUTING" = "on" ] && echo "SRS 分流已开: sing-box 客户端含 geosite-cn/geoip-cn + fakeip DNS; mihomo 文件内有 GEOSITE/GEOIP 片段待合并"
+[ "$CLIENT_MUX" = "off" ] && echo "客户端 mux 已关 (高丢包模式): smux/multiplex enabled=false"
 if command -v qrencode >/dev/null 2>&1 && [ -f "$WR_CONF_DIR/client/uris.txt" ]; then
   echo "首节点二维码(手机扫码导入):"
   head -n1 "$WR_CONF_DIR/client/uris.txt" | qrencode -t ANSIUTF8 || true

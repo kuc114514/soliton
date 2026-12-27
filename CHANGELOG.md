@@ -3,6 +3,27 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## [2.0.0] - 2026-12-27
+
+提速定版（agy 提速评估结论：协议层已近天花板，只做真实提速项）。全部新开关默认保持 v1.3.0 行为（`--srs-routing off`、`--client-mux on`、Hy2 不标定不跳跃时生成配置与 v1.3 语义一致）；`nodes.json` schema 升至 `"2.0"`（新增 `client_mux`/`srs_routing` 与 Hy2 `up_mbps`/`down_mbps`/`port_hop` 字段），v1.1–v1.3 格式仍可被 `gen_clients.py` / `windrush check` / `windrush share` 直接读取；`windrush status/check --json` 的 `schema_version` 升至 `"2.0"`。
+
+### 新增
+- Hy2 brutal 带宽标定：`--hy2-up-mbps N` / `--hy2-down-mbps N`（**客户端视角**上/下行，服务端入站自动互换写入；可只填一边）。文档与安装提示均警告：填真实带宽 **80–90%**，填虚高 brutal 过量发包反而降速；不填走 BBR 自动。客户端 mihomo `up/down`、sing-box `up_mbps/down_mbps`、FlClash/Verge 同步写入（URI 无标准带宽字段，不写）
+- Hy2 UDP 端口跳跃：`--hy2-port-hop START-END`（如 `20000-30000`，段宽上限 10000，与 SS2022 UDP 段重叠拒绝）。客户端 mihomo `ports`+`hop-interval`、sing-box `server_ports`+`hop_interval`、URI `host:443,20000-30000`；服务端在配置目录生成 `hy2-port-hop.sh`（iptables 优先、nft 兜底，幂等 `apply|rollback`），安装时 root 且有 iptables/nft 自动 apply 并打印回滚命令，无权限/无工具诚实提示跳过并给手动命令（dry-run 明说 would-apply）；卸载自动 rollback，升级从 `config.env` 恢复并重新 apply
+- SRS 规则集分流 + DNS 冷启动：`--srs-routing on|off`（默认 off）。sing-box 客户端生成 `route.rule_set` 远程集（SagerNet geosite-cn/geoip-cn `.srs`，经代理下载、每日更新）+ 国内/私有直连、其余走风驰优选组，并生成 `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google` 可改 + 国内域名本地 DNS；sing-box ≥ 1.12 dns 格式）。mihomo 文件附 GEOSITE/GEOIP 规则片段（注释形式待合并，不覆盖现有 rules）；`windrush share --format singbox` 同步携带
+- 高丢包关 mux：`--client-mux on|off`（默认 on）写入 `nodes.json` 并贯穿全部客户端生成与 `windrush share`（mihomo/FlClash/Verge `smux enabled:false`、sing-box 去掉 `multiplex`）；与已有 `--remote-mux off` 配合消除队头阻塞
+- `windrush status` 协议项新增 Hy2 `brutal_mbps`/`port_hop` 脱敏展示；`upgrade.sh` 恢复全部 v2 开关；测试矩阵扩展至 145 项以上（调优全客户端/非法输入/兼容/share 全覆盖）
+
+### 明确不做（定版结论）
+- Trojan/TUIC：与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层近天花板，加协议不提速
+- ACME 证书自动化：只服务于上述域名生态，Hy2 自签+pin 已够用
+- 多用户：管理功能而非提速项，单用户自建定位不变
+
+### 边界（诚实说明）
+- brutal 标定随网络变化失准（换 Wi-Fi/流量需重填或不填走 BBR）；端口跳跃规则不跨重启持久化，重启后重跑 `hy2-port-hop.sh apply`，且安全组需放行整个 UDP 段
+- SRS 规则集首次下载依赖代理连通（`download_detour`）；DoH 为占位解析器，按需替换
+- Hy2 调优参数在未启用 hy2 协议时警告并忽略（与 `--tls-cert` 行为一致）
+
 ## [1.3.0] - 2026-12-27
 
 零域名多协议。100% 向后兼容 v1.2.0：不传 `--protocols` 时行为与 v1.2 完全一致（仅 SS2022）；`nodes.json` schema 升至 `"1.3"`（新增 `protocols` 字段），v1.1/v1.2 格式仍可被 `gen_clients.py` / `windrush check` / `windrush share` 直接读取。
@@ -19,7 +40,7 @@
 - Reality 目标站（SNI）可用性不做启动前探测：默认候选可能被运营商干扰或目标站变更，连不上时换 `--reality-sni` 重装
 - Hy2 自签证书靠 pin 校验：客户端若忽略 `fingerprint`/`pinSHA256` 只开跳过校验，存在中间人风险；有域名证书时优先 `--tls-cert/--tls-key`
 - NAT 环境下 Reality/Hy2 客户端端口即监听端口，需自行做同号端口映射（`--public-port` 只映射 SS2022 段）
-- Trojan/TUIC/ACME/Geo 分流/多用户仍在 v2.0.0（强依赖域名+可信 TLS 生态）
+- Trojan/TUIC/ACME/Geo 分流/多用户原定 v2.0.0（v2.0.0 定版已改为明确不做，Geo 分流以 SRS 形式落地，见上方 2.0.0 条目）
 
 ## [1.2.0] - 2026-12-27
 

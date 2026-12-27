@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v1.3.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -19,7 +19,7 @@
 
 ---
 
-> **v1.3.0 已发布**：零域名多协议——SS2022 + VLESS-Reality + Hysteria2 同机共存（`--protocols ss2022,reality,hy2`），全客户端导出，`windrush status` 八项体检（含 UDP 监听/Reality 完整性）。100% 向后兼容 v1.2（不传 `--protocols` 时行为不变）。详见 [CHANGELOG](CHANGELOG.md)。
+> **v2.0.0 已发布**：提速定版——协议层已近天花板，本版只做真实提速项：Hy2 brutal 带宽标定 + UDP 端口跳跃、SRS 规则集国内直连分流 + fakeip DNS 冷启动、高丢包关客户端 mux。Trojan/TUIC/ACME/多用户明确不做（理由见路线图）。全部新开关默认关/保持 v1.3 行为，向后兼容。详见 [CHANGELOG](CHANGELOG.md)。
 
 ## 适用场景
 
@@ -140,6 +140,10 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--reality-port` / `--reality-sni` | `443` / `www.microsoft.com` | VLESS-Reality TCP 端口与伪装目标站（候选值，可换任意 TLS1.3+H2 域名） |
 | `--hy2-port` | `443` | Hysteria2 UDP 端口（可与 Reality TCP 同号） |
 | `--tls-cert` / `--tls-key` | 自签 | Hy2 已有证书（须成对）；默认 openssl 自签并打印 SHA256 pin |
+| `--hy2-up-mbps` / `--hy2-down-mbps` | 不设=BBR 自动 | Hy2 brutal 带宽标定（**客户端视角**上/下行 Mbps）；填真实带宽 **80–90%**，填虚高反降速 |
+| `--hy2-port-hop` | 关 | Hy2 UDP 端口跳跃段如 `20000-30000`；服务端 root+iptables/nft 时自动加 REDIRECT 并给回滚命令，无权限诚实提示跳过 |
+| `--srs-routing` | `off` | `on`：sing-box 客户端加 geosite-cn/geoip-cn SRS 分流 + fakeip/DoH DNS；mihomo 给 GEOSITE/GEOIP 片段 |
+| `--client-mux` | `on` | `off`：关客户端 smux/h2mux（高丢包防队头阻塞，建议配 `--remote-mux off`） |
 
 </details>
 
@@ -158,7 +162,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | Surge 5+ | `surge.conf` | ❌ 不支持 | ✅ underlying-proxy（不导出 Reality/Hy2，文件内明说） |
 | Shadowrocket / v2rayN | `uris.txt` / `shadowrocket.conf` | ❌ | 手动设转发（含 vless/hysteria2 URI） |
 | Loon | `loon.conf` | ❌ | 策略组（不导出 Reality/Hy2，文件内明说） |
-| Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说，v2.0 兼容入口 |
+| Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说；Trojan 兼容入口已明确不做 |
 | 通用订阅 | `sub-base64.txt` | 视客户端 | 节点列表 |
 
 FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，relay 模式前置组选「⚡ 前置自动优选(到VPS)」，节点选「⚡ 风驰落地」；direct 直接选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
@@ -215,6 +219,20 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2
 - 客户端：Mihomo/sing-box/FlClash/Verge/URI/订阅全含三协议并进自动优选组；Surge/Loon/QX 片段不导出 Reality/Hy2（文件内明说）。三协议流量同样可链远程落地（v1.2 链式出站），`windrush share` 一次性分发多协议订阅，`windrush status` 查 UDP 监听与 Reality 字段完整性（脱敏）。
 
 
+### 6. 提速调优：Hy2 精细调优 / SRS 分流 / 关 mux（v2.0）
+
+```bash
+sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
+  --hy2-up-mbps 80 --hy2-down-mbps 180 --hy2-port-hop 20000-30000 \
+  --srs-routing on
+# 高丢包线路再加: --client-mux off --remote-mux off
+```
+
+- **brutal 带宽标定**：`--hy2-up-mbps/--hy2-down-mbps` 是**客户端视角**的真实上/下行（服务端入站自动互换写入）。brutal 按标定值恒定发包、不看丢包退让：**填真实带宽的 80–90%**，填虚高会过量发包、队列溢出，**反而降速甚至断流**；拿不准就宁可填低或不填（不填走 BBR 自动）。带宽随网络变化（换 Wi-Fi/流量）时标定会失准，这是 brutal 的固有取舍。
+- **端口跳跃**：`--hy2-port-hop 20000-30000` 让客户端在段内轮换 UDP 端口（抗单端口 QoS/封堵）。客户端 mihomo `ports`、sing-box `server_ports`、URI `host:443,20000-30000` 自动写入；服务端生成 `hy2-port-hop.sh`（iptables 优先、nft 兜底，`apply|rollback`），安装时 root 且有 iptables/nft 就自动 apply 并打印回滚命令，无权限/无工具则**明说跳过**并给手动命令（绝不假装生效）。注意：安全组要放行**整个 UDP 段**；规则**不跨重启持久化**，重启后重跑 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；卸载时自动 rollback。跳跃段与 SS2022 UDP 端口段重叠会被拒绝（REDIRECT 会偷走 SS2022 的 UDP 流量）。
+- **SRS 分流 + DNS 冷启动**（`--srs-routing on`，默认关）：sing-box 客户端生成 `route.rule_set`（geosite-cn/geoip-cn 远程 SRS，国内直连、其余走风驰优选组）+ `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google`，可改成你自己的解析器；国内域名走本地 DNS）。国内流量不再绕道 VPS、DNS 不再冷启动等解析。需 sing-box ≥ 1.12 的 dns 格式；规则集经代理下载（`download_detour`），首次启动需能连上代理。mihomo 文件内附 GEOSITE/GEOIP 规则片段（注释形式，取消注释合并进主配置，需备 geodata），不直接覆盖你现有 rules。FlClash/Verge 覆写脚本不注入分流（保持只管节点）。
+- **高丢包关 mux**：mux 复用一条 TCP 承载所有流，丢一个包整条连接队头阻塞。高丢包线路 `--client-mux off`（客户端 smux/multiplex 关闭）+ `--remote-mux off`（链式段同样关），每请求独立连接、互不拖累；低丢包线路保持开，握手复用收益更大。
+
 ## 升级与回滚
 
 ```bash
@@ -230,7 +248,8 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v1.1.0** 全环境 + 全客户端底座：模块化重构、全发行版/OpenVZ/LXC/老内核/OpenRC/非 root 自适应降级、IPv6-only/NAT 修复、全客户端导出（FlClash/Verge/Mihomo-Stash-OpenWrt/sing-box-Nekoray/Surge/Shadowrocket/Loon/QX 标注/订阅/二维码）、探针随机路径+双栈、SOCKS5/HTTP 回环、`scripts/bench.sh`、多环境测试矩阵
 - [x] **v1.2.0** 多拓扑 + 可观测 + 易分发：远程链式出站、多落地 urltest/selector、`windrush status` 体检、一次性 token 临时订阅扫码导入、`windrush check` 多入口健康检查
 - [x] **v1.3.0** 零域名多协议：VLESS-Reality + Hysteria2 与 SS2022 同机共存、全客户端导出、status UDP/Reality 检查
-- [ ] **v2.0.0** 域名/TLS 生态：Trojan/TUIC（强依赖域名+可信 TLS）、ACME 证书自动化、GeoIP/GeoSite 分流、多用户
+- [x] **v2.0.0** 提速定版：Hy2 brutal 带宽标定 + UDP 端口跳跃（REDIRECT 脚本可回滚）、SRS 规则集分流 + fakeip DNS、高丢包关客户端 mux；全部默认保持 v1.3 行为
+- **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
 
 ## FAQ
 

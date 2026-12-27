@@ -17,6 +17,12 @@
 #   next to the config + SHA256 pin printed). Reality keypair: sing-box binary
 #   first, then python cryptography, then openssl X25519; none available =>
 #   hard error, except dry-run which uses clearly-labelled placeholder keys.
+# v2.0 speed tuning (optional, all default off/on = v1.3 behavior):
+#   HY2_UP_MBPS/HY2_DOWN_MBPS brutal bandwidth from the CLIENT's perspective
+#   (server inbound swaps them); HY2_PORT_HOP=START-END (client ports range +
+#   hy2-port-hop.sh REDIRECT script written next to the config, apply/rollback);
+#   SRS_ROUTING=on|off (default off), CLIENT_MUX=on|off (default on) recorded
+#   in nodes.json for gen_clients.py / windrush share.
 
 wr_build_singbox() {
   WR_OUT_CFG="$1" WR_OUT_CREDS="$2" WR_OUT_NODES="$3" python3 - <<'PYEOF'
@@ -76,6 +82,36 @@ hy2_port = _port_env("HY2_PORT", 443)
 reality_sni = (os.environ.get("REALITY_SNI", "") or "www.microsoft.com").strip()
 if not re.match(r"^(?=.{1,253}$)[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$", reality_sni):
     fail(f"bad --reality-sni: {reality_sni} (expected a domain like www.microsoft.com)")
+def _mbps_env(name):
+    raw = (os.environ.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        v = int(raw)
+    except ValueError:
+        fail(f"bad {name}: expected a positive integer Mbps")
+    if not 1 <= v <= 100000:
+        fail(f"bad {name}: Mbps out of range (1-100000)")
+    return v
+hy2_up_mbps = _mbps_env("HY2_UP_MBPS")      # client uplink (brutal)
+hy2_down_mbps = _mbps_env("HY2_DOWN_MBPS")  # client downlink (brutal)
+hy2_port_hop = (os.environ.get("HY2_PORT_HOP", "") or "").strip() or None
+hop_range = None
+if hy2_port_hop:
+    m = re.match(r"^(\d+)-(\d+)$", hy2_port_hop)
+    if not m:
+        fail("bad --hy2-port-hop: expected START-END like 20000-30000")
+    hop_range = (int(m.group(1)), int(m.group(2)))
+    if not (1 <= hop_range[0] < hop_range[1] <= 65535):
+        fail("bad --hy2-port-hop: need 1 <= START < END <= 65535")
+    if hop_range[1] - hop_range[0] > 10000:
+        fail("bad --hy2-port-hop: range too wide (max 10000 ports)")
+srs_routing = (os.environ.get("SRS_ROUTING", "off") or "off").strip().lower()
+if srs_routing not in ("on", "off"):
+    fail("bad --srs-routing: on|off")
+client_mux = (os.environ.get("CLIENT_MUX", "on") or "on").strip().lower()
+if client_mux not in ("on", "off"):
+    fail("bad --client-mux: on|off")
 tls_cert = os.environ.get("TLS_CERT", "")
 tls_key = os.environ.get("TLS_KEY", "")
 if bool(tls_cert) != bool(tls_key):
@@ -104,6 +140,15 @@ if "hy2" in protocols:
     _claim(_udp, "udp", hy2_port, "hysteria2")
 if probe_port:
     _claim(_tcp, "tcp", probe_port, "204 probe")
+if hop_range and "ss2022" in protocols:
+    _ss_udp = range(base, base + count)
+    if hop_range[0] <= _ss_udp.stop - 1 and hop_range[1] >= _ss_udp.start:
+        fail("bad --hy2-port-hop: range overlaps the ss2022 UDP port range "
+             f"({base}-{base + count - 1}); REDIRECT would steal ss2022 UDP traffic")
+if (hy2_up_mbps or hy2_down_mbps or hy2_port_hop) and "hy2" not in protocols:
+    print("[WARN] --hy2-up-mbps/--hy2-down-mbps/--hy2-port-hop given but hy2 not in "
+          "--protocols; ignoring", file=sys.stderr)
+    hy2_up_mbps = hy2_down_mbps = hy2_port_hop = hop_range = None
 if strategy not in ("urltest", "selector"):
     fail(f"bad --outbound-strategy: {strategy} (urltest|selector)")
 
@@ -322,6 +367,47 @@ def cert_pin(cert_path):
         return None
     return hashlib.sha256(der).hexdigest()
 
+PORT_HOP_SCRIPT = """#!/usr/bin/env bash
+# WindRush Hysteria2 port hopping: UDP {start}-{end} -> {port} (REDIRECT).
+# Usage: sudo bash hy2-port-hop.sh apply|rollback
+# Rules are NOT persistent across reboot; re-run apply after boot
+# (or hook it into your own boot scripts). Rollback removes exactly
+# the rules apply added.
+set -u
+START={start}; END={end}; PORT={port}
+if [ "$(id -u)" != "0" ]; then echo "[ERR] need root to change firewall rules" >&2; exit 1; fi
+case "${{1:-apply}}" in
+  apply)
+    if command -v iptables >/dev/null 2>&1; then
+      iptables -t nat -C PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT" 2>/dev/null || \
+        iptables -t nat -A PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT"
+      if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -C PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT" 2>/dev/null || \
+          ip6tables -t nat -A PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT"
+      fi
+      echo "applied: iptables REDIRECT udp $START:$END -> $PORT"
+    elif command -v nft >/dev/null 2>&1; then
+      nft list table inet windrush >/dev/null 2>&1 || {{
+        nft add table inet windrush
+        nft add chain inet windrush prerouting '{{ type nat hook prerouting priority -100; }}'
+        nft add rule inet windrush prerouting udp dport "$START-$END" redirect to :"$PORT"
+      }}
+      echo "applied: nftables REDIRECT udp $START-$END -> $PORT"
+    else
+      echo "[ERR] neither iptables nor nft found; add the REDIRECT rule manually" >&2; exit 1
+    fi ;;
+  rollback)
+    if command -v iptables >/dev/null 2>&1; then
+      iptables -t nat -D PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT" 2>/dev/null || true
+      command -v ip6tables >/dev/null 2>&1 && \
+        ip6tables -t nat -D PREROUTING -p udp --dport "$START:$END" -j REDIRECT --to-ports "$PORT" 2>/dev/null || true
+    fi
+    command -v nft >/dev/null 2>&1 && nft delete table inet windrush 2>/dev/null || true
+    echo "rolled back: port-hop REDIRECT udp $START:$END -> $PORT removed" ;;
+  *) echo "usage: $0 apply|rollback" >&2; exit 64 ;;
+esac
+"""
+
 protocols_meta = {"ss2022": {"enabled": "ss2022" in protocols,
                              "count": count if "ss2022" in protocols else 0}}
 cfg_dir = os.path.dirname(os.path.abspath(os.environ["WR_OUT_CFG"]))
@@ -406,19 +492,42 @@ if "hy2" in protocols:
         for _p in (cert_path, key_path):
             os.chmod(_p, 0o600)
     pin = cert_pin(cert_path)
-    inbounds.append({
+    hy2_inbound = {
         "type": "hysteria2", "tag": "windrush-hy2", "listen": "::",
         "listen_port": hy2_port, "users": [{"password": hy2_pw}],
         "tls": {"enabled": True, "server_name": hy2_sni, "alpn": ["h3"],
                 "certificate_path": cert_path, "key_path": key_path},
-    })
+    }
+    # brutal bandwidth is configured from the client's perspective; the
+    # server's up is the client's down and vice versa, so swap on inbound.
+    if hy2_down_mbps:
+        hy2_inbound["up_mbps"] = hy2_down_mbps
+    if hy2_up_mbps:
+        hy2_inbound["down_mbps"] = hy2_up_mbps
+    inbounds.append(hy2_inbound)
     cred_lines += [f"hy2_password={hy2_pw}", f"hy2_cert_sha256={pin or ''}"]
     protocols_meta["hysteria2"] = {
         "enabled": True, "name": "⚡ 风驰 Hysteria2", "port": hy2_port,
         "listen_port": hy2_port, "password": hy2_pw, "server_name": hy2_sni,
         "alpn": ["h3"], "cert_sha256": pin, "self_signed": self_signed,
         "insecure": self_signed,
+        "up_mbps": hy2_up_mbps, "down_mbps": hy2_down_mbps,
+        "port_hop": hy2_port_hop, "hop_interval": "30s" if hy2_port_hop else None,
     }
+    if hy2_up_mbps or hy2_down_mbps:
+        print(f"[hy2] brutal bandwidth (client perspective): up={hy2_up_mbps}Mbps "
+              f"down={hy2_down_mbps}Mbps - fill 80-90% of real bandwidth, "
+              "inflated values slow you down")
+    if hy2_port_hop:
+        _script = os.path.join(cfg_dir, "hy2-port-hop.sh")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(_script, "w", encoding="utf-8") as _f:
+            _f.write(PORT_HOP_SCRIPT.format(start=hop_range[0], end=hop_range[1],
+                                            port=hy2_port))
+        os.chmod(_script, 0o755)
+        print(f"[hy2] port hopping udp/{hy2_port_hop} -> udp/{hy2_port}: "
+              f"REDIRECT script {_script} (apply|rollback); "
+              "remember to allow the whole UDP range in your firewall/security group")
     print(f"[hy2] udp/{hy2_port} sni={hy2_sni} cert_sha256_pin={pin}"
           + (" (self-signed: clients must skip verify / pin this hash)" if self_signed else ""))
 
@@ -540,9 +649,10 @@ if "reality" in protocols:
 # hy2 is UDP: no honest connect-probe, so it stays out of endpoints[];
 # `windrush status` checks its UDP listen socket instead.
 
-meta = {"schema_version": "1.3", "version": version, "mode": mode, "host": public_host,
+meta = {"schema_version": "2.0", "version": version, "mode": mode, "host": public_host,
         "probe_port": probe_port, "probe_path": probe_path, "udp": udp, "nodes": nodes,
-        "protocols": protocols_meta, "chain": chain, "endpoints": endpoints}
+        "protocols": protocols_meta, "chain": chain, "endpoints": endpoints,
+        "client_mux": client_mux == "on", "srs_routing": srs_routing == "on"}
 
 for path, content in [
     (os.environ["WR_OUT_CFG"], json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"),
