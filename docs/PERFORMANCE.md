@@ -54,3 +54,13 @@ Top3实验：分层分流+住宅剥离、大小流隔离、双线错峰竞速。
 P0落地：VPS initcwnd/initrwnd 32 + MSS钳制1360(9080-9087) + 双向保活(keepalive30/10/3, 客户端idle15) + h2mux min-streams 4→1打散抗队头阻塞 + 前置url-test tolerance40/interval180/lazy:false防震荡毁复用。通用多机场脚本自动识别前置池(香港优先/亚太/全部,重名去重,信息节点过滤)。
 A/B交替实测(VM出口→VPS 64KB,15+15): initcwnd10中位399ms vs 32中位331ms, -17%。机场真机收益待Chen手机验。
 玄学: 换smux/yamux、探针大body、load-balance双机场、TFO、改帧大小。全文 docs/agy-root-relay.txt
+
+## 继续发掘潜力（agy 2026-12-27，Chen要求，治本方向）
+热TTFB已贴地板，大头在住宅段/冷启动首屏/晚高峰P95。治本项按收益：
+1. 住宅段粘性会话+同区网关+出口预建连：1.5s→0.45-0.75s（-50~70%），最高优先A/B。
+2. h2mux多连接条带化+调大流控窗口：晚高峰P95降25-45%。注：与现行min-streams1打散策略需A/B对决（min-streams4/池化 vs 1/打散），实测判胜不拍脑袋。
+3. VPS出口DNS乐观缓存(serve-expired+prefetch)+屏蔽无效AAAA：冷启动减40-120ms（slow_start_after_idle=0/notsent_lowat已落地）。
+4. 中转入口P95抖动感知切换（真实TTFB+丢包EWMA+滞回）：晚高峰P95降20-40%。
+5. 心跳收紧15-20s防NAT假活：消除静置后1-3s尖刺。
+玄学：rmem/wmem拉64MB+、initcwnd拉64/100、中转QUIC/魔改BBR、关timestamps/SACK、套TLS/WS、somaxconn/tw_recycle。
+Top3 A/B：A住宅同区粘性 B h2mux池化参数 C 内核+乐观DNS。全文 docs/agy-potential.txt（本地存档）
