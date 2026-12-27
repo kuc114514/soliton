@@ -184,12 +184,12 @@ var EXTRA = {extra_js};
   config["unified-delay"] = true;
   config["tcp-concurrent"] = true;
   config["keep-alive-interval"] = 15;
-  config["keep-alive-idle"] = 60;
+  config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
   var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
   var nodes = NODES.map(function (n) {{
-    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, tfo: true, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
     if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
     return p;
   }});
@@ -197,7 +197,7 @@ var EXTRA = {extra_js};
   if (MODE === "relay") {{
     var transitNames = original.map(function (p) {{ return p.name; }});
     var groups = [
-      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 50, proxies: transitNames }},
+      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 40, proxies: transitNames }},
       {{ name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }}
     ];
     config["proxy-groups"] = config["proxy-groups"].filter(function (g) {{
@@ -226,7 +226,7 @@ def render_mihomo_yaml(meta):
         lines.append(f"    udp: {udp_s}")
         lines.append("    tfo: true")
         if meta["client_mux"]:
-            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
+            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }")
         else:
             lines.append("    smux: { enabled: false }  # 高丢包关 mux（--client-mux off），避免队头阻塞")
         if meta["mode"] == "relay":
@@ -279,7 +279,7 @@ def render_mihomo_yaml(meta):
             "    type: url-test",
             f"    url: {json.dumps(probe_url(meta))}",
             "    interval: 180",
-            "    tolerance: 50",
+            "    tolerance: 40",
             f"    proxies: [{names}]",
             '  - name: "⚡ 风驰"',
             "    type: select",
@@ -291,7 +291,7 @@ def render_mihomo_yaml(meta):
             "    type: url-test",
             f"    url: {json.dumps(probe_url(meta))}",
             "    interval: 180",
-            "    tolerance: 50",
+            "    tolerance: 40",
             "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
             '  - name: "✈️ 前置中转"',
             "    type: select",
@@ -329,7 +329,7 @@ def render_singbox_client(meta):
         }
         if meta["client_mux"]:
             ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                               "max_connections": 4, "min_streams": 4, "padding": False}
+                               "max_connections": 4, "min_streams": 1, "padding": False}
         if not meta["udp"]:
             ob["network"] = "tcp"
         if meta["mode"] == "relay":

@@ -48,3 +48,9 @@
 玄学：美西侧缓存、通用自定义协议、MitM注入、机场中转QUIC/FEC。
 A/B实测（VM出口）：冷连接TTFB中位547ms vs 连接复用207ms，省62%——证明冷启动才是体感大头，预热/复用/预取真实有效。
 Top3实验：分层分流+住宅剥离、大小流隔离、双线错峰竞速。全文 docs/agy-creative-speedup.txt
+
+## 治本攻坚中转段（agy 2026-12-27，Chen：分流治标不治本）
+根因：热TTFB 210ms贴近物理地板170-185ms，均值最多抠15-35ms；真痛点是冷启动0.7-1.1s、晚高峰P95长尾、首屏多包多RTT。
+P0落地：VPS initcwnd/initrwnd 32 + MSS钳制1360(9080-9087) + 双向保活(keepalive30/10/3, 客户端idle15) + h2mux min-streams 4→1打散抗队头阻塞 + 前置url-test tolerance40/interval180/lazy:false防震荡毁复用。通用多机场脚本自动识别前置池(香港优先/亚太/全部,重名去重,信息节点过滤)。
+A/B交替实测(VM出口→VPS 64KB,15+15): initcwnd10中位399ms vs 32中位331ms, -17%。机场真机收益待Chen手机验。
+玄学: 换smux/yamux、探针大body、load-balance双机场、TFO、改帧大小。全文 docs/agy-root-relay.txt

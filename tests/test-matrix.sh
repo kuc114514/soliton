@@ -47,7 +47,7 @@ check "sing-box-client valid" python3 -m json.tool "$O/client/sing-box-client.js
 check "sub decodes to uris" bash -c "base64 -d '$O/client/sub-base64.txt' | diff - '$O/client/uris.txt'"
 check "probe fixed path" grep_q "probe_path=/generate_204" "$O/config.env"
 check "server mux padding false" grep_q '"padding": false' "$O/sing-box.json"
-check "client tolerance 50" grep_q "tolerance: 50" "$O/client/flclash-override.js"
+check "client tolerance 40" grep_q "tolerance: 40" "$O/client/flclash-override.js"
 check "credentials 600" bash -c "[ \"\$(stat -c %a '$O/credentials.txt')\" = 600 ]"
 check "nodes.json 600" bash -c "[ \"\$(stat -c %a '$O/nodes.json')\" = 600 ]"
 if command -v node >/dev/null 2>&1; then
@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.2.0" bash -c "./server/windrush --version | grep -q '3.2.0'"
+check "windrush --version is 3.2.1" bash -c "./server/windrush --version | grep -q '3.2.1'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1192,7 +1192,7 @@ check "bench svg exists" test -f docs/assets/bench-compare.svg
 check "architecture svg exists" test -f docs/assets/architecture.svg
 check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
-check "VERSION is 3.2.0" bash -c "[ \"\$(cat VERSION)\" = 3.2.0 ]"
+check "VERSION is 3.2.1" bash -c "[ \"\$(cat VERSION)\" = 3.2.1 ]"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

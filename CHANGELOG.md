@@ -3,6 +3,15 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.2.1 — 治本攻坚中转段版
+
+agy 攻坚、Muse 落地。分流是治标，本版专攻中转段本身；向后兼容 v3.2.0。
+
+- VPS 内核：`initcwnd/initrwnd 32` 首屏多包 1 RTT 灌完、MSS 钳制 1360 消 PMTU 黑洞抖动、双向保活 `tcp_keepalive 30/10/3` 防机场 NAT 回收冷启动。
+- h2mux 抗队头阻塞：`min-streams 4→1` 前 4 并发打散独立 TCP；客户端 `keep-alive-idle 15`、去 TFO。
+- 通用多机场覆写：自动识别任意订阅前置节点，信息节点过滤、跨机场重名去重、香港>亚太>全部自动选池；url-test `tolerance 40/lazy:false` 防震荡毁连接复用。
+- A/B 交替实测（64KB，15+15）：initcwnd 10 中位 399ms → 32 中位 331ms（-17%）。热 TTFB 贴近物理地板，均值空间 15–35ms 明说；真收益在冷启动/P95/首屏。详见 docs/PERFORMANCE.md。
+
 ## v3.2.0 — Top3 创造性提速版
 
 agy 设计、Muse 落地。零改服务端、零改节点端口密码，客户端覆写层实现；向后兼容 v3.1.0。

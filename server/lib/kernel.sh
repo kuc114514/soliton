@@ -12,6 +12,9 @@ wr_write_sysctl() {
     [ "$WR_K_NUM" -ge 312 ] && echo "net.ipv4.tcp_notsent_lowat = 16384"
     [ "$WR_K_NUM" -ge 307 ] && echo "net.ipv4.tcp_fastopen = 3"
     echo "net.ipv4.tcp_mtu_probing = 1"
+    echo "net.ipv4.tcp_keepalive_time = 30"
+    echo "net.ipv4.tcp_keepalive_intvl = 10"
+    echo "net.ipv4.tcp_keepalive_probes = 3"
     echo "net.core.rmem_max = 16777216"
     echo "net.core.wmem_max = 16777216"
     echo "net.ipv4.tcp_rmem = 4096 87380 16777216"
@@ -37,5 +40,23 @@ wr_apply_sysctl() {
     case "$k" in ''|'#'*) continue ;; esac
     sysctl -w "${k}=${v}" >/dev/null 2>&1 || { echo "[WARN] sysctl 跳过不支持项: $k"; failed=$((failed + 1)); }
   done < /etc/sysctl.d/99-windrush.conf
+  wr_apply_route_tune
   echo "[OK] 内核调优已生效: cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) qdisc=$WR_QDISC (跳过 $failed 项)"
+}
+
+# Root-relay tuning: initcwnd 32 (first-screen multi-packet in 1 RTT) + MSS clamp 1360
+# (kill PMTU blackhole jitter under stacked encapsulation). Best-effort, reversible.
+wr_apply_route_tune() {
+  [ "$WR_CAN_SYSCTL" = "1" ] || return 0
+  local gw dev
+  gw="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
+  dev="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+  if [ -n "$gw" ] && [ -n "$dev" ]; then
+    ip route change default via "$gw" dev "$dev" initcwnd 32 initrwnd 32 2>/dev/null       && echo "[OK] initcwnd/initrwnd=32 ($dev)" || echo "[WARN] initcwnd 设置跳过"
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    local ports="${WR_MSS_PORTS:-9080:9087}"
+    iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN --sport "$ports" -j TCPMSS --set-mss 1360 2>/dev/null       || iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN --sport "$ports" -j TCPMSS --set-mss 1360 2>/dev/null       && echo "[OK] MSS clamp 1360 ($ports)" || echo "[WARN] MSS clamp 跳过"
+    iptables -t mangle -C PREROUTING -p tcp --tcp-flags SYN,RST SYN --dport "$ports" -j TCPMSS --set-mss 1360 2>/dev/null       || iptables -t mangle -A PREROUTING -p tcp --tcp-flags SYN,RST SYN --dport "$ports" -j TCPMSS --set-mss 1360 2>/dev/null || true
+  fi
 }

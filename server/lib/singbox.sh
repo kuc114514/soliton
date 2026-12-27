@@ -568,7 +568,7 @@ else:
                   "server_port": r["port"], "method": r["method"], "password": r["password"]}
             if remote_mux:
                 ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_connections": 4, "min_streams": 4, "padding": False}
+                                   "max_connections": 4, "min_streams": 1, "padding": False}
         else:
             ob = {"type": "socks", "tag": r["tag"], "server": r["host"],
                   "server_port": r["port"], "version": "5"}

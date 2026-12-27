@@ -666,7 +666,7 @@ def render_share(nodes, fmt):
                   "password": n["password"]}
             if client_mux:
                 ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_connections": 4, "min_streams": 4, "padding": False}
+                                   "max_connections": 4, "min_streams": 1, "padding": False}
             if not udp:
                 ob["network"] = "tcp"
             outbounds.append(ob)
@@ -745,7 +745,7 @@ def render_share(nodes, fmt):
             f"    password: {json.dumps(n['password'])}",
             f"    udp: {'true' if udp else 'false'}",
             "    tfo: true",
-            "    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }"
+            "    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }"
             if client_mux else "    smux: { enabled: false }",
         ]
     if reality:
@@ -792,7 +792,7 @@ def render_share(nodes, fmt):
             "    type: url-test",
             f"    url: {json.dumps(probe)}",
             "    interval: 180",
-            "    tolerance: 50",
+            "    tolerance: 40",
             f"    proxies: [{names}]",
         ]
     return ("\n".join(lines) + "\n").encode(), "text/yaml; charset=utf-8"
@@ -1154,7 +1154,7 @@ def cmd_share(args):
 
 def main(argv=None):
     p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share / bench")
-    p.add_argument("--version", action="version", version="windrush 3.2.0")
+    p.add_argument("--version", action="version", version="windrush 3.2.1")
     sub = p.add_subparsers(dest="cmd")
 
     ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")
