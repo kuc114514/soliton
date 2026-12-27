@@ -589,9 +589,15 @@ else:
         else:
             aggregate = {"type": "selector", "tag": "remote-select",
                          "outbounds": members, "default": tags[0]}
-        final = aggregate["tag"]
+        remote_target_tag = aggregate["tag"]
     else:
-        final = tags[0]
+        remote_target_tag = tags[0]
+
+    egress_mode = (os.environ.get("EGRESS_MODE", "split") or "split").strip().lower()
+    if mode == "egress" and egress_mode == "split":
+        final = "direct"
+    else:
+        final = remote_target_tag
 
     # anti-loop: private ranges and the remotes themselves must go direct,
     # otherwise chain dialing would recurse into the chain.
@@ -616,6 +622,17 @@ else:
         if count == 1 and strategy == "urltest":
             print("[WARN] --keep-local-direct with a single entry: that entry stays "
                   "local-direct; add --count 2+ for a chained entry", file=sys.stderr)
+    if mode == "egress" and egress_mode == "split":
+        # Default residential egress split routing: AI / streaming / risk domains go via
+        # residential outbound; all other traffic stays direct to avoid residential bottleneck.
+        rules.append({
+            "domain_suffix": [
+                "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+                "claude.ai", "anthropic.com", "gemini.google.com", "aistudio.google.com",
+                "netflix.com", "nflxvideo.net", "disneyplus.com", "hulu.com", "tiktok.com",
+            ],
+            "outbound": remote_target_tag,
+        })
     outbounds = ([aggregate] if aggregate else []) + remote_obs + outbounds
     # chain metadata for nodes.json: whitelist only, NEVER remote passwords.
     chain = {

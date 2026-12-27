@@ -5,10 +5,10 @@
 **砍掉多余握手，把延迟还给每一跳。**
 
 面向自建 VPS 与链式代理的轻量级低延迟加速套件：Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针。
-不换机场、不换落地、不动原节点，一套脚本同时覆盖 **中转加速 / 链式出口 / 直连自建 / 纯内核调优**。
+不换机场、不换落地、不动原节点，一套脚本覆盖所有用户：**直连加速（优先）/ 中转提速 / 指定IP·住宅出口 / 软路由 / 纯内核调优**，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v2.0.1-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.0.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -19,7 +19,9 @@
 
 ---
 
-> **v2.0.1 已发布（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 50。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
+> **v3.0.0 全覆盖版已发布**：优先级 **直连加速 > 中转提速 > 指定IP/住宅出口**。启动先只读探测 VPS 已有节点/协议/端口/面板（xray/sing-box/ss/vless/reality/hy2/trojan、3x-ui 等，凭据字段绝不读取输出），空白机一键直连新建，已有现代节点只加内核底座不重复造轮子，已有传统节点并行新端口升级、原配置零修改，软路由不启公网服务端。`--detect-only` 只体检，`--mode auto`（默认）场景自适应，`--mode egress --egress-mode split|global` 住宅分流/全局。v2 实验出口仍默认关。详见 [CHANGELOG](CHANGELOG.md)。
+
+> **v2.0.1 实测纠偏（v3 继承）**：（实测纠偏版）**：作者手机经机场中转实测，v2 实验新出口（新端口 SS2022 / Reality / Hy2）能用但**慢于原加速层**（VPS 本地同速，慢在中转路径的未验证变量）；且部署实例并未启用 SRS/fakeip/Hy2 标定/端口跳跃（代码有开关、默认关），此前宣传口径过头，本版纠正。默认推荐回到实测验证组合：**加速层主力 + 原版兜底**，探针固定 `18080/generate_204`，前置优选容差 50。实验协议保留为显式 opt-in，不宣称中转场景更快。详见 [CHANGELOG](CHANGELOG.md)。
 
 | 默认状态 | 内容 |
 |---|---|
@@ -32,6 +34,10 @@
 
 | 场景 | 推荐模式 | 生效特性 | 预期收益 |
 |---|---|---|---|
+| **单 VPS 直连加速（默认优先）** | `auto`/`direct` | 探测+内核+h2mux/Reality/Hy2 | 空白机一键新建，已有节点无损并行 |
+| **已有节点（3x-ui/Xray/sing-box）** | `auto` | 只读探测+内核底座/并行层 | 原配置零修改、原端口零中断 |
+| **指定IP/住宅出口** | `egress` | split分流/global全局 | AI/流媒体走住宅，其余直连 |
+| **软路由/旁路由** | `router` | conntrack调优+客户端导出 | 不启公网服务端 |
 | **机场中转 → 自有 VPS 落地** | `relay` | 内核 + h2mux + 204 探针 | 消除中转段重复握手，自动优选到 VPS 真实最快的入口 |
 | **链式代理 / 住宅 IP / 家宽出口** | `relay` | 内核 + h2mux + 204 探针 | 高延迟多跳链路 TTFB 降幅最明显 |
 | **多台自建 VPS 中转**（入口机 → 落地机） | `relay` + `--remote-targets-file` | 内核 + h2mux + 204 探针 + 链式出站 | 入口到落地保持长连接复用；多落地 `urltest` 自动选最快、挂了自动切换 |

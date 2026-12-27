@@ -29,7 +29,7 @@ echo "== syntax =="
 for f in get.sh server/install.sh server/upgrade.sh server/uninstall.sh server/lib/*.sh scripts/bench.sh; do
   check "bash -n $f" bash -n "$f"
 done
-check "py_compile probe+gen+windrush" python3 -m py_compile server/probe204.py server/lib/gen_clients.py server/windrush
+check "py_compile probe+gen+windrush+v3" python3 -m py_compile server/probe204.py server/lib/gen_clients.py server/lib/detector.py server/lib/planner.py server/windrush
 check "windrush CLI executable" test -x server/windrush
 
 # 1 Debian KVM root standard
@@ -854,7 +854,289 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 2.0.1" bash -c "./server/windrush --version | grep -q '2.0.1'"
+check "windrush --version is 3.0.0" bash -c "./server/windrush --version | grep -q '3.0.0'"
+
+# ================= v3.0.0: detector / planner / zero-leak / modes =================
+echo "== v3.0 detector, zero-leakage & planner =="
+
+# Build a rich mock fixture with high-realism secrets, panels, docker, and occupied ports
+V3FIX="$TMP/v3-fixture-secrets.json"
+LEGACY_CFG="$TMP/existing-xray.json"
+cat > "$LEGACY_CFG" <<'EOF'
+{
+  // comment in jsonc
+  "inbounds": [
+    {
+      "protocol": "vmess",
+      "port": 9080,
+      "listen": "0.0.0.0",
+      "settings": {
+        "clients": [
+          { "id": "11111111-2222-3333-4444-555555555555", "alterId": 0 }
+        ]
+      },
+      "streamSettings": { "network": "ws", "security": "tls" }
+    }
+  ]
+}
+EOF
+LEGACY_SHA_BEFORE="$(sha256sum "$LEGACY_CFG" | awk '{print $1}')"
+
+python3 - "$V3FIX" "$LEGACY_CFG" <<'PYEOF'
+import json, sys
+out_path, legacy_cfg = sys.argv[1], sys.argv[2]
+fixture = {
+    "processes": [
+        {
+            "pid": 1001,
+            "comm": "xray",
+            "argv": ["/usr/local/bin/xray", "run", "-c", "/etc/xray/config.json", "-k", "INLINE_CLI_SECRET_777"]
+        },
+        {
+            "pid": 1002,
+            "comm": "hysteria",
+            "argv": ["/usr/local/bin/hysteria", "server", "--config", "/etc/hysteria/config.yaml", "--auth=AUTH_TOKEN_888"]
+        },
+        {
+            "pid": 1003,
+            "comm": "x-ui",
+            "argv": ["/usr/local/x-ui/x-ui", "--db", "/etc/x-ui/x-ui.db"]
+        }
+    ],
+    "systemd_units": [
+        "xray.service loaded active running Xray Service",
+        "3x-ui.service loaded active running 3x-ui Panel"
+    ],
+    "docker_ps": [
+        "sb-node\tghcr.io/sagernet/sing-box:latest\t0.0.0.0:8443->8443/tcp, [::]:8443->8443/udp"
+    ],
+    "ss_output": "\n".join([
+        "tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=500,fd=3))",
+        "tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:((\"xray\",pid=1001,fd=4))",
+        "udp UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:((\"hysteria\",pid=1002,fd=5))",
+        "tcp LISTEN 0 4096 0.0.0.0:9080 0.0.0.0:* users:((\"xray\",pid=1001,fd=6))",
+        "tcp LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:((\"probe\",pid=600,fd=3))"
+    ]),
+    "config_files": {
+        "/etc/xray/config.json": json.dumps({
+            "inbounds": [{
+                "protocol": "vless",
+                "port": 443,
+                "listen": "0.0.0.0",
+                "settings": {"clients": [{"id": "11111111-2222-3333-4444-555555555555"}]},
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "privateKey": "PRIVKEY_DO_NOT_LEAK_XYZ",
+                        "shortIds": ["deadbeefcafebabe"]
+                    }
+                }
+            }]
+        }),
+        "/etc/hysteria/config.yaml": "listen: :443\nauth:\n  type: password\n  password: SUPER_SECRET_PASS_999\nobfs:\n  type: salamander\n  salamander:\n    password: HY2_OBFS_SECRET_555\n"
+    },
+    "host_info": {
+        "kernel": "6.1.0",
+        "virt": "kvm",
+        "can_sysctl": True,
+        "has_bbr": True,
+        "has_fq": True,
+        "ram_mb": 2048,
+        "ipv4": True,
+        "ipv6": True,
+        "mtu": 1500
+    }
+}
+json.dump(fixture, open(out_path, "w"), indent=2)
+PYEOF
+
+python3 server/lib/detector.py --detect-only --json --fixture "$V3FIX" > "$TMP/v3-det.json"
+python3 server/lib/detector.py --detect-only --fixture "$V3FIX" > "$TMP/v3-det.txt"
+bash server/install.sh --detect-only --json --fixture "$V3FIX" > "$TMP/v3-inst-det.json"
+bash server/install.sh --detect-only --fixture "$V3FIX" > "$TMP/v3-inst-det.txt"
+
+pycheck "detector detects xray reality + hy2 + docker + 3x-ui panel" "$TMP/v3-det.json" <<'PYEOF'
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert p["host_role"] == "vps"
+assert "3x-ui" in p["panels"]
+nodes = p["detected_nodes"]
+assert any(n["engine"] == "xray" and n["protocol"] == "vless" and n["security"] == "reality" and n["port"] == 443 for n in nodes)
+assert any(n["engine"] == "hysteria2" and n["l4"] == "udp" and n["port"] == 443 for n in nodes)
+assert any(n["engine"] == "sing-box" and n["port"] == 8443 for n in nodes)
+assert all(n["managed_by_panel"] is True for n in nodes if n["engine"] in ("xray", "hysteria2"))
+assert 443 in p["occupied_ports"]["tcp"] and 8443 in p["occupied_ports"]["tcp"]
+assert 443 in p["occupied_ports"]["udp"] and 8443 in p["occupied_ports"]["udp"]
+PYEOF
+
+check "install.sh --detect-only --json matches detector schema" python3 -m json.tool "$TMP/v3-inst-det.json"
+check "zero credential leakage across detector + install --detect-only" bash -c \
+  "! grep -E '11111111-2222-3333-4444-555555555555|SUPER_SECRET_PASS_999|PRIVKEY_DO_NOT_LEAK_XYZ|deadbeefcafebabe|INLINE_CLI_SECRET_777|AUTH_TOKEN_888|HY2_OBFS_SECRET_555' \
+     '$TMP/v3-det.json' '$TMP/v3-det.txt' '$TMP/v3-inst-det.json' '$TMP/v3-inst-det.txt'"
+
+# Corrupted JSON + restricted container + router fixtures
+python3 - "$TMP" <<'PYEOF'
+import json, os, sys
+tmp = sys.argv[1]
+json.dump({
+    "processes": [{"pid": 2001, "comm": "xray", "argv": ["xray", "-c", "/bad/corrupt.json"]}],
+    "config_files": {"/bad/corrupt.json": "{not valid json!!! password: SECRET_CORRUPT_123"},
+    "host_info": {"virt": "openvz", "can_sysctl": False, "has_bbr": False, "ram_mb": 512}
+}, open(os.path.join(tmp, "fix-openvz.json"), "w"))
+json.dump({
+    "processes": [{"pid": 3001, "comm": "mihomo", "argv": ["mihomo", "-c", "/etc/mihomo/config.yaml"]}],
+    "config_files": {"/etc/mihomo/config.yaml": "tproxy-port: 7893\nsecret: MIHOMO_SECRET_999\n"},
+    "host_info": {"virt": "none", "can_sysctl": True, "is_openwrt": True, "has_tproxy_or_tun": True, "rfc1918_only": True}
+}, open(os.path.join(tmp, "fix-router.json"), "w"))
+json.dump({
+    "processes": [],
+    "ss_output": "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",
+    "host_info": {"virt": "kvm", "can_sysctl": True, "has_bbr": True, "ram_mb": 1024}
+}, open(os.path.join(tmp, "fix-clean.json"), "w"))
+json.dump({
+    "processes": [{"pid": 4001, "comm": "xray", "argv": ["xray", "-c", os.path.join(tmp, "existing-xray.json")]}],
+    "ss_output": "tcp LISTEN 0 128 0.0.0.0:9080 0.0.0.0:* users:((\"xray\",pid=4001,fd=3))",
+    "host_info": {"virt": "kvm", "can_sysctl": True, "has_bbr": True, "ram_mb": 1024}
+}, open(os.path.join(tmp, "fix-legacy.json"), "w"))
+PYEOF
+
+python3 server/lib/detector.py --json --fixture "$TMP/fix-openvz.json" > "$TMP/det-openvz.json"
+pycheck "corrupt JSON degrades gracefully & OpenVZ detected & zero leak" "$TMP/det-openvz.json" <<'PYEOF'
+import json, sys
+raw = open(sys.argv[1]).read()
+assert "SECRET_CORRUPT_123" not in raw
+p = json.loads(raw)
+assert p["host_role"] == "restricted_container"
+PYEOF
+
+python3 server/lib/detector.py --json --fixture "$TMP/fix-router.json" > "$TMP/det-router.json"
+pycheck "OpenWrt router detected & mihomo secret not leaked" "$TMP/det-router.json" <<'PYEOF'
+import json, sys
+raw = open(sys.argv[1]).read()
+assert "MIHOMO_SECRET_999" not in raw
+p = json.loads(raw)
+assert p["host_role"] == "router"
+PYEOF
+
+# Planner decision tree: S1-A / S1-B / S1-C / S2-A / S2-B / S3-A / S3-B / R + port avoidance
+pycheck "planner decision tree & port conflict avoidance" "$TMP" <<'PYEOF'
+import json, os, subprocess, sys
+tmp = sys.argv[1]
+def run_plan(fix, *extra):
+    out = subprocess.check_output(
+        ["python3", "server/lib/planner.py", "--json", "--fixture", os.path.join(tmp, fix), *extra],
+        text=True
+    )
+    return json.loads(out)
+
+# S1-A: clean VPS + auto -> direct-first
+p_clean = run_plan("fix-clean.json", "--goal", "auto")
+assert p_clean["priority_order"] == ["direct", "relay", "egress"]
+assert p_clean["scenario"] == "S1-A" and p_clean["resolved_mode"] == "direct"
+assert p_clean["touch_existing"] is False and p_clean["experimental_v2_egress"] is False
+
+# S1-B: existing modern node + auto -> kernel-only (L0 non-destructive)
+p_mod = run_plan("v3-fixture-secrets.json", "--goal", "auto")
+assert p_mod["scenario"] == "S1-B" and p_mod["resolved_mode"] == "kernel-only"
+assert p_mod["touch_existing"] is False and p_mod["start_public_server"] is False
+
+# S1-C: existing legacy node on 9080 + auto -> direct parallel with port avoidance
+p_leg = run_plan("fix-legacy.json", "--goal", "auto")
+assert p_leg["scenario"] == "S1-C" and p_leg["resolved_mode"] == "direct"
+assert p_leg["touch_existing"] is False
+assert p_leg["ports"]["base_port"] != 9080 and len(p_leg["ports"]["adjustments"]) >= 1
+
+# Port avoidance across ss2022 + reality + hy2 + probe when 443/8443/9080/18080 occupied
+p_ports = run_plan("v3-fixture-secrets.json", "--goal", "relay",
+                   "--protocols", "ss2022,reality,hy2", "--count", "2")
+assert p_ports["scenario"] == "S2-B" and p_ports["experimental_v2_egress"] is False
+pts = p_ports["ports"]
+assert pts["base_port"] != 9080
+assert pts["reality_port"] not in (443, 8443)
+assert pts["hy2_port"] not in (443, 8443)
+assert pts["probe_port"] != 18080
+
+# S2-A clean relay, S2-C upstream sub
+p_r_clean = run_plan("fix-clean.json", "--goal", "relay")
+assert p_r_clean["scenario"] == "S2-A" and p_r_clean["experimental_v2_egress"] is False
+p_r_sub = run_plan("fix-clean.json", "--goal", "relay", "--has-upstream-sub")
+assert p_r_sub["scenario"] == "S2-C"
+
+# S3-A residential split (default) & S3-B chained
+p_eg = run_plan("fix-clean.json", "--goal", "egress")
+assert p_eg["scenario"] == "S3-A" and p_eg["egress_routing"] == "split"
+p_eg_chain = run_plan("fix-clean.json", "--goal", "egress", "--has-chain", "--egress-mode", "global")
+assert p_eg_chain["scenario"] == "S3-B" and p_eg_chain["egress_routing"] == "global"
+
+# R: router auto-detected -> no public server
+p_rt = run_plan("fix-router.json", "--goal", "auto")
+assert p_rt["scenario"] == "R" and p_rt["resolved_mode"] == "router"
+assert p_rt["start_public_server"] is False
+PYEOF
+
+echo "== v3.0 install.sh modes & non-destructive parallel =="
+# auto on clean VPS -> direct
+O="$TMP/v3-auto-clean"
+run_case "v3 auto clean VPS (direct-first)" "$O" "${MOCK_ENV[@]}" -- \
+  --mode auto --fixture "$TMP/fix-clean.json"
+check "auto clean -> mode=direct" grep_q "^mode=direct$" "$O/config.env"
+check "auto clean -> experimental_v2_egress=0" grep_q "^experimental_v2_egress=0$" "$O/config.env"
+check "auto clean -> sing-box.json generated" test -f "$O/sing-box.json"
+
+# auto on existing modern node -> kernel-only (no duplicate server, untouched existing)
+O="$TMP/v3-auto-modern"
+run_case "v3 auto existing modern node" "$O" "${MOCK_ENV[@]}" -- \
+  --mode auto --fixture "$V3FIX"
+check "auto modern -> mode=kernel-only" grep_q "^mode=kernel-only$" "$O/config.env"
+check "auto modern -> no duplicate sing-box.json" bash -c "[ ! -f '$O/sing-box.json' ]"
+
+# auto on existing legacy node (port 9080 occupied) -> direct parallel on shifted port, original config SHA256 unchanged
+O="$TMP/v3-auto-legacy"
+run_case "v3 auto legacy parallel + port avoidance" "$O" "${MOCK_ENV[@]}" -- \
+  --mode auto --fixture "$TMP/fix-legacy.json"
+check "auto legacy -> mode=direct" grep_q "^mode=direct$" "$O/config.env"
+check "auto legacy -> base_port shifted off 9080" not_grep_q "^base_port=9080$" "$O/config.env"
+LEGACY_SHA_AFTER="$(sha256sum "$LEGACY_CFG" | awk '{print $1}')"
+[ "$LEGACY_SHA_BEFORE" = "$LEGACY_SHA_AFTER" ] && ok "existing node config SHA256 100% unchanged" || bad "existing node config modified!"
+
+# egress mode: split (default) vs global
+O="$TMP/v3-egress-split"
+run_case "v3 egress split routing" "$O" "${MOCK_ENV[@]}" -- \
+  --mode egress --fixture "$TMP/fix-clean.json" \
+  --remote-target "socks5://resuser:RESSECRET@198.51.100.55:1080#res-1"
+pycheck "egress split: AI/streaming via residential, final=direct, no secret leak" "$O/sing-box.json" "$O/nodes.json" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["route"]["final"] == "direct"
+split_rules = [r for r in cfg["route"]["rules"] if "domain_suffix" in r and r["outbound"] == "res-1"]
+assert split_rules and "openai.com" in split_rules[0]["domain_suffix"]
+assert "RESSECRET" not in open(sys.argv[2]).read()
+PYEOF
+check "egress split recorded in config.env" grep_q "^egress_mode=split$" "$O/config.env"
+
+O="$TMP/v3-egress-global"
+run_case "v3 egress global routing" "$O" "${MOCK_ENV[@]}" -- \
+  --mode egress --egress-mode global --fixture "$TMP/fix-clean.json" \
+  --remote-target "socks5://198.51.100.55:1080#res-1"
+pycheck "egress global: final=res-1" "$O/sing-box.json" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["route"]["final"] == "res-1"
+PYEOF
+
+# router mode: never starts public server, writes router sysctl + guide
+O="$TMP/v3-router"
+run_case "v3 router mode (no public server)" "$O" "${MOCK_ENV[@]}" -- \
+  --mode router --fixture "$TMP/fix-router.json"
+check "router mode -> mode=router" grep_q "^mode=router$" "$O/config.env"
+check "router mode -> no sing-box.json" bash -c "[ ! -f '$O/sing-box.json' ]"
+check "router mode -> router-guide.txt generated" test -f "$O/router-guide.txt"
+check "router mode -> conntrack tuning in sysctl" grep_q "nf_conntrack_max" "$O/99-windrush.conf"
+
+# get.sh direct-first wizard order check
+check "get.sh defaults to direct-first --mode auto" grep -q -- "--mode auto" get.sh
+check "install.sh wizard puts direct-first as option 1" grep_q "1) 自动推荐 / 直连加速" server/install.sh
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

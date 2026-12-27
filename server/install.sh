@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v2.0: modular orchestrator
-#   L0 detect -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
-# Modes: relay (transit+loopback+probe) | direct | kernel-only
+# 风驰 WindRush installer v3.0: modular orchestrator (direct-first, read-only detect, non-destructive)
+#   L0 detect -> L0.5 planner -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
+# Modes: auto (direct-first) | direct | relay | egress | router | kernel-only
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -9,6 +9,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null || echo dev)"
 
 MODE="${WINDRUSH_MODE:-${ACCEL_MODE:-relay}}"
+MODE_EXPLICIT=0
+[ -n "${WINDRUSH_MODE:-}${ACCEL_MODE:-}" ] && MODE_EXPLICIT=1
 BASE_PORT="${WINDRUSH_BASE_PORT:-${ACCEL_BASE_PORT:-9080}}"
 COUNT="${WINDRUSH_COUNT:-${ACCEL_COUNT:-}}"
 TARGET_BASE="${WINDRUSH_TARGET_BASE:-${ACCEL_TARGET_BASE:-8080}}"
@@ -40,13 +42,26 @@ HY2_DOWN_MBPS="${WINDRUSH_HY2_DOWN_MBPS:-}"
 HY2_PORT_HOP="${WINDRUSH_HY2_PORT_HOP:-}"
 SRS_ROUTING="${WINDRUSH_SRS_ROUTING:-off}"
 CLIENT_MUX="${WINDRUSH_CLIENT_MUX:-on}"
+EGRESS_MODE="${WINDRUSH_EGRESS_MODE:-split}"
+NO_TOUCH_EXISTING=1
+EXPERIMENTAL_V2_EGRESS="${WINDRUSH_EXPERIMENTAL_V2_EGRESS:-0}"
+FIXTURE_FILE="${WINDRUSH_FIXTURE:-}"
+DETECT_ONLY=0; DETECT_JSON=0
+PLAN_SCENARIO=""
 DRY_RUN=0; INTERACTIVE=0; KEEP=0
 
 usage() {
   cat <<EOF
 风驰 WindRush v$VERSION installer
-Usage: bash server/install.sh [--mode relay|direct|kernel-only] [options]
-  --mode MODE            relay|direct|kernel-only (default relay)
+Usage: bash server/install.sh [--mode auto|direct|relay|egress|router|kernel-only] [options]
+  --detect-only          read-only environment & existing-node audit (zero credentials, touches nothing)
+  --json                 with --detect-only, emit sanitized JSON EnvironmentProfile
+  --fixture FILE         mock detector fixture JSON (for offline testing / dry-run)
+  --mode MODE            auto|direct|relay|egress|router|kernel-only
+                         (auto = direct-first adaptive; v2.0.1 CLI default remains relay)
+  --egress-mode M        split (default, AI/streaming via residential) | global (with --mode egress)
+  --no-touch-existing    never modify existing node configs (default: on)
+  --experimental-v2-egress  opt-in experimental v2 egress (default: off)
   --port N               base listen port (default 9080)
   --count N              entries (relay default 8, direct default 1)
   --target-base N        loopback target base port (default 8080)
@@ -99,7 +114,13 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --mode) MODE="$2"; shift 2;;
+    --mode) MODE="$2"; MODE_EXPLICIT=1; shift 2;;
+    --detect-only) DETECT_ONLY=1; shift;;
+    --json) DETECT_JSON=1; shift;;
+    --fixture) FIXTURE_FILE="$2"; shift 2;;
+    --egress-mode) EGRESS_MODE="$2"; shift 2;;
+    --no-touch-existing) NO_TOUCH_EXISTING=1; shift;;
+    --experimental-v2-egress) EXPERIMENTAL_V2_EGRESS=1; shift;;
     --port) BASE_PORT="$2"; shift 2;;
     --count) COUNT="$2"; shift 2;;
     --target-base) TARGET_BASE="$2"; shift 2;;
@@ -142,7 +163,30 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$MODE" in relay|direct|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;; esac
+case "$MODE" in auto|relay|direct|egress|router|kernel-only) ;; *) echo "bad mode: $MODE"; exit 1;; esac
+case "$EGRESS_MODE" in split|global) ;; *) echo "bad egress-mode: $EGRESS_MODE (split|global)"; exit 1;; esac
+if [ -n "$FIXTURE_FILE" ] && [ ! -f "$FIXTURE_FILE" ]; then
+  echo "[ERR] --fixture not found: $FIXTURE_FILE"; exit 1
+fi
+
+# --detect-only: pure read-only audit, zero credentials, touches nothing.
+if [ "$DETECT_ONLY" = "1" ]; then
+  _det_args=(--detect-only)
+  [ "$DETECT_JSON" = "1" ] && _det_args+=(--json)
+  [ -n "$FIXTURE_FILE" ] && _det_args+=(--fixture "$FIXTURE_FILE")
+  python3 "$SCRIPT_DIR/lib/detector.py" "${_det_args[@]}"
+  if [ "$DETECT_JSON" != "1" ]; then
+    _plan_goal="auto"
+    [ "$MODE_EXPLICIT" = "1" ] && _plan_goal="$MODE"
+    _plan_args=(--goal "$_plan_goal" --base-port "$BASE_PORT" --reality-port "$REALITY_PORT" --hy2-port "$HY2_PORT" --protocols "$PROTOCOLS" --egress-mode "$EGRESS_MODE")
+    [ -n "$COUNT" ] && _plan_args+=(--count "$COUNT")
+    [ -n "$PROBE_PORT" ] && _plan_args+=(--probe-port "$PROBE_PORT")
+    [ -n "$FIXTURE_FILE" ] && _plan_args+=(--fixture "$FIXTURE_FILE")
+    [ "$EXPERIMENTAL_V2_EGRESS" = "1" ] && _plan_args+=(--experimental-v2-egress)
+    python3 "$SCRIPT_DIR/lib/planner.py" "${_plan_args[@]}"
+  fi
+  exit 0
+fi
 case "$TARGET_PROTO" in ss|socks|http) ;; *) echo "bad target-proto: $TARGET_PROTO"; exit 1;; esac
 case "$OUTBOUND_STRATEGY" in urltest|selector) ;; *) echo "bad outbound-strategy: $OUTBOUND_STRATEGY (urltest|selector)"; exit 1;; esac
 case "$REMOTE_MUX" in on|off) ;; *) echo "bad remote-mux: $REMOTE_MUX (on|off)"; exit 1;; esac
@@ -159,7 +203,7 @@ if [ -n "$HY2_PORT_HOP" ]; then
 fi
 case ",$PROTOCOLS," in
   *",reality,"*|*",hy2,"*|*",hysteria2,"*)
-    [ "$MODE" = "kernel-only" ] && { echo "[ERR] --protocols reality/hy2 needs relay/direct mode (kernel-only has no sing-box)"; exit 1; } ;;
+    [ "$MODE" = "kernel-only" ] || [ "$MODE" = "router" ] && { echo "[ERR] --protocols reality/hy2 needs auto/direct/relay/egress mode (kernel-only/router has no public sing-box)"; exit 1; } ;;
 esac
 if { [ -n "$TLS_CERT" ] && [ -z "$TLS_KEY" ]; } || { [ -z "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; }; then
   echo "[ERR] --tls-cert and --tls-key must be given together"; exit 1
@@ -167,10 +211,39 @@ fi
 if [ -n "$REMOTE_TARGETS_FILE" ] && [ ! -f "$REMOTE_TARGETS_FILE" ]; then
   echo "[ERR] --remote-targets-file not found: $REMOTE_TARGETS_FILE"; exit 1
 fi
-if { [ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ]; } && [ "$MODE" = "kernel-only" ]; then
-  echo "[ERR] --remote-target needs relay/direct mode (kernel-only has no sing-box)"; exit 1
+if { [ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ]; } && { [ "$MODE" = "kernel-only" ] || [ "$MODE" = "router" ]; }; then
+  echo "[ERR] --remote-target needs auto/direct/relay/egress mode (kernel-only/router has no public sing-box)"; exit 1
 fi
-[ -z "$COUNT" ] && { [ "$MODE" = "direct" ] && COUNT=1 || COUNT=8; }
+
+# Resolve auto / egress / router via read-only detector + planner (non-destructive, port avoidance).
+wr_run_planner() {
+  local _goal="$1"
+  local _plan_args=(--goal "$_goal" --base-port "$BASE_PORT" --reality-port "$REALITY_PORT" --hy2-port "$HY2_PORT" --protocols "$PROTOCOLS" --egress-mode "$EGRESS_MODE" --shell)
+  [ -n "$COUNT" ] && _plan_args+=(--count "$COUNT")
+  [ -n "$PROBE_PORT" ] && _plan_args+=(--probe-port "$PROBE_PORT")
+  [ -n "$FIXTURE_FILE" ] && _plan_args+=(--fixture "$FIXTURE_FILE")
+  [ "$EXPERIMENTAL_V2_EGRESS" = "1" ] && _plan_args+=(--experimental-v2-egress)
+  local _exports
+  _exports="$(python3 "$SCRIPT_DIR/lib/planner.py" "${_plan_args[@]}")"
+  eval "$_exports"
+  if [ "$_goal" = "auto" ]; then
+    MODE="$PLAN_MODE"
+  fi
+  if [ "${PLAN_PORT_ADJUSTMENTS:-0}" -gt 0 ]; then
+    echo "[PLAN] 检测到端口占用，自动避让: base=$BASE_PORT->$PLAN_BASE_PORT reality=$REALITY_PORT->$PLAN_REALITY_PORT hy2=$HY2_PORT->$PLAN_HY2_PORT probe=${PROBE_PORT:-0}->$PLAN_PROBE_PORT"
+    BASE_PORT="$PLAN_BASE_PORT"
+    REALITY_PORT="$PLAN_REALITY_PORT"
+    HY2_PORT="$PLAN_HY2_PORT"
+    [ -n "$PROBE_PORT" ] || [ "$MODE" = "relay" ] && PROBE_PORT="$PLAN_PROBE_PORT"
+  fi
+  echo "[PLAN] 场景=[$PLAN_SCENARIO] $PLAN_SCENARIO_NAME | 模式=$MODE | 原配置修改=绝不修改 | 实验出口=$PLAN_EXP_V2_EGRESS"
+}
+
+if [ "$MODE" = "auto" ] || [ "$MODE" = "egress" ] || [ "$MODE" = "router" ]; then
+  wr_run_planner "$MODE"
+fi
+
+[ -z "$COUNT" ] && { [ "$MODE" = "relay" ] && COUNT=8 || COUNT=1; }
 [ -z "$PROBE_PORT" ] && { [ "$MODE" = "relay" ] && PROBE_PORT=18080 || PROBE_PORT=0; }
 
 # shellcheck disable=SC1091
@@ -188,21 +261,36 @@ export DRY_RUN
 wr_detect_env
 
 if [ "$INTERACTIVE" = "1" ]; then
-  echo "== 风驰 WindRush v$VERSION 接入向导 =="
+  echo "== 风驰 WindRush v$VERSION 接入向导（直连优先 · 无损并行） =="
   wr_print_env_summary
-  echo "模式: 1)中转加速 relay  2)直连加速 direct  3)仅内核调优 kernel-only"
-  read -r -p "选择 [1]: " _m; case "${_m:-1}" in 2) MODE=direct;; 3) MODE=kernel-only;; *) MODE=relay;; esac
+  python3 "$SCRIPT_DIR/lib/detector.py" --detect-only ${FIXTURE_FILE:+--fixture "$FIXTURE_FILE"} || true
+  echo "模式（直连优先，绝不修改已有节点配置）:"
+  echo "  1) 自动推荐 / 直连加速 auto (默认：直连优先，已有节点无损并行)"
+  echo "  2) 直连加速 direct"
+  echo "  3) 中转提速 relay (原加速层 SS2022+h2mux，实验出口默认关)"
+  echo "  4) 指定 IP / 住宅出口 egress (默认按需分流)"
+  echo "  5) 仅内核调优 kernel-only"
+  echo "  6) 软路由优化 router (不启公网服务)"
+  read -r -p "选择 [1]: " _m
+  case "${_m:-1}" in
+    2) MODE=direct;;
+    3) MODE=relay;;
+    4) MODE=egress;;
+    5) MODE=kernel-only;;
+    6) MODE=router;;
+    *) MODE=auto; wr_run_planner auto;;
+  esac
   if [ "$MODE" = "kernel-only" ] && [ "$WR_CAN_SYSCTL" != "1" ]; then
-    echo "[ERR] 当前环境无内核调优权限，kernel-only 无事可做。请选择 relay/direct（应用层加速仍可用）。"
+    echo "[ERR] 当前环境无内核调优权限，kernel-only 无事可做。请选择 direct/relay/egress（应用层加速仍可用）。"
     exit 1
   fi
-  if [ "$MODE" != "kernel-only" ]; then
+  if [ "$MODE" != "kernel-only" ] && [ "$MODE" != "router" ]; then
     # suggest a free base port
     while command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -q ":${BASE_PORT} "; do
       BASE_PORT=$((BASE_PORT + 100))
     done
     read -r -p "起始端口 [$BASE_PORT]: " _p; BASE_PORT="${_p:-$BASE_PORT}"
-    _dc=8; [ "$MODE" = "direct" ] && _dc=1
+    _dc=1; [ "$MODE" = "relay" ] && _dc=8
     read -r -p "入口数量 [$_dc]: " _c; COUNT="${_c:-$_dc}"
     if [ "$MODE" = "relay" ] && [ "$COUNT" -gt 1 ]; then
       read -r -p "回环出口协议 ss/socks/http [$TARGET_PROTO]: " _tp; TARGET_PROTO="${_tp:-$TARGET_PROTO}"
@@ -210,7 +298,10 @@ if [ "$INTERACTIVE" = "1" ]; then
         read -r -s -p "原出口密码 (无密码回车): " TARGET_PASSWORD; echo
       fi
     fi
-    [ "$MODE" = "direct" ] && PROBE_PORT=0
+    if [ "$MODE" = "egress" ]; then
+      read -r -p "住宅出口路由 split(按需分流)/global(全局) [$EGRESS_MODE]: " _em; EGRESS_MODE="${_em:-$EGRESS_MODE}"
+    fi
+    [ "$MODE" != "relay" ] && PROBE_PORT=0
   fi
 fi
 
@@ -240,7 +331,8 @@ export MODE BASE_PORT COUNT TARGET_BASE TARGET_PROTO TARGET_METHOD TARGET_PASSWO
   PUBLIC_HOST PUBLIC_PORT PROBE_PORT PROBE_PATH NO_UDP VERSION \
   REMOTE_TARGETS REMOTE_TARGETS_FILE OUTBOUND_STRATEGY REMOTE_MUX URLTEST_URL KEEP_LOCAL_DIRECT \
   PROTOCOLS REALITY_PORT REALITY_SNI HY2_PORT TLS_CERT TLS_KEY \
-  HY2_UP_MBPS HY2_DOWN_MBPS HY2_PORT_HOP SRS_ROUTING CLIENT_MUX
+  HY2_UP_MBPS HY2_DOWN_MBPS HY2_PORT_HOP SRS_ROUTING CLIENT_MUX \
+  EGRESS_MODE NO_TOUCH_EXISTING EXPERIMENTAL_V2_EGRESS
 OLD_CREDS_FILE=""
 [ "$KEEP" = "1" ] && [ -f "$WR_CONF_DIR/credentials.txt" ] && OLD_CREDS_FILE="$WR_CONF_DIR/credentials.txt"
 export OLD_CREDS_FILE
@@ -272,10 +364,26 @@ hy2_down_mbps=$HY2_DOWN_MBPS
 hy2_port_hop=$HY2_PORT_HOP
 srs_routing=$SRS_ROUTING
 client_mux=$CLIENT_MUX
+egress_mode=$EGRESS_MODE
+no_touch_existing=$NO_TOUCH_EXISTING
+experimental_v2_egress=$EXPERIMENTAL_V2_EGRESS
+detected_scenario=$PLAN_SCENARIO
 remote_enabled=$([ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ] && echo 1 || echo 0)
 version=$VERSION
 EOF
   chmod 600 "$1"
+}
+
+write_router_guide() {
+  cat > "$1" <<EOF
+# WindRush v$VERSION 软路由/旁路由优化指引
+# 模式: router (绝不启动公网服务端；原路由器/代理配置未做任何修改)
+# 1. 内核调优已生成: 99-windrush.conf (BBR + fq + conntrack + MTU probing)
+# 2. Mihomo / OpenClash / PassWall / sing-box 网关建议:
+#    - 保持现有 TPROXY / TUN 入站配置不变
+#    - 启用 TCP 并发与低延迟 DNS 缓存，避免递归 DNS 拖累首包
+#    - 弱网/晚高峰场景在客户端优先选用 Reality (TCP) + Hysteria2 (UDP) 双栈自动优选
+EOF
 }
 
 wr_apply_port_hop() {
@@ -312,7 +420,9 @@ if [ "$DRY_RUN" = "1" ]; then
   wr_print_env_summary
   mkdir -p "$OUT_DIR/client" "$OUT_DIR/service"
   wr_write_sysctl "$OUT_DIR/99-windrush.conf"
-  if [ "$MODE" != "kernel-only" ]; then
+  if [ "$MODE" = "router" ]; then
+    write_router_guide "$OUT_DIR/router-guide.txt"
+  elif [ "$MODE" != "kernel-only" ]; then
     wr_build_singbox "$OUT_DIR/sing-box.json" "$OUT_DIR/credentials.txt" "$OUT_DIR/nodes.json"
     wr_apply_port_hop "$OUT_DIR"
     gen_all_clients "$OUT_DIR/nodes.json" "$OUT_DIR/client"
@@ -339,6 +449,14 @@ wr_apply_sysctl
 
 if [ "$MODE" = "kernel-only" ]; then
   echo "done (kernel-only). rollback: bash server/uninstall.sh"
+  exit 0
+fi
+
+if [ "$MODE" = "router" ]; then
+  mkdir -p "$WR_CONF_DIR"
+  write_router_guide "$WR_CONF_DIR/router-guide.txt"
+  write_config_env "$WR_CONF_DIR/config.env"
+  echo "done (router: no public server started; guide: $WR_CONF_DIR/router-guide.txt). rollback: bash server/uninstall.sh"
   exit 0
 fi
 

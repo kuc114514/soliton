@@ -16,6 +16,11 @@ wr_write_sysctl() {
     echo "net.core.wmem_max = 16777216"
     echo "net.ipv4.tcp_rmem = 4096 87380 16777216"
     echo "net.ipv4.tcp_wmem = 4096 65536 16777216"
+    if [ "${MODE:-}" = "router" ]; then
+      echo "# Router/gateway conntrack & forwarding tuning (no public proxy server)"
+      echo "net.netfilter.nf_conntrack_max = 131072"
+      echo "net.core.netdev_max_backlog = 16384"
+    fi
   } > "$out"
 }
 

@@ -3,6 +3,14 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.0.0 — 全覆盖版（直连优先）
+
+- 优先级：直连加速 > 中转提速 > 指定IP/住宅出口；`get.sh`/向导默认 `--mode auto` 直连优先。
+- 新增只读探测引擎 `server/lib/detector.py`：进程/systemd/Docker端口/ss端口/白名单配置元信息，识别 xray/sing-box/ss/vless/reality/hy2/trojan 与 3x-ui/s-ui/Marzban 面板；凭据字段入口丢弃、输出递归清洗，零泄漏审计入测试。
+- 新增场景决策 `server/lib/planner.py`：空白直连 S1-A、已有现代节点无损底座 S1-B、传统节点并行升级 S1-C、中转 S2、住宅 S3、软路由 R；端口自动避让，强制不改原配置。
+- 新增 `--detect-only`、`--mode auto|egress|router`、`--egress-mode split|global`、`--no-touch-existing`（默认）、`--experimental-v2-egress`（默认关，继承 v2.0.1 实测纠偏）。
+- 测试矩阵 151 → 174 项全过（探测/零泄漏/决策树/原配置SHA256零变动/egress/router）。
+
 ## [2.0.1] - 2026-12-27
 
 实测纠偏与收口（agy 审查）。作者手机经机场中转实测：v2 实验新出口能用但慢于原加速层（VPS 本地同速）；部署实例未启用 SRS/fakeip/Hy2 标定/端口跳跃，宣传与实测不符，本版对齐。
