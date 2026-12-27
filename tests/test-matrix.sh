@@ -266,7 +266,7 @@ for k in ("schema_version", "chain", "endpoints"):
 json.dump(n, open(sys.argv[2], "w"))
 PY
 check "v1.1 nodes.json renders" python3 server/lib/gen_clients.py "$TMP/nodes-v11.json" "$TMP/client-v11"
-check "v1.2 multi mihomo url-test group" grep_q "风驰自动优选" "$TMP/r3/client/mihomo-proxies.yaml"
+check "v1.2 multi mihomo url-test group" grep_q "🚀 节点选择" "$TMP/r3/client/mihomo-proxies.yaml"
 pycheck "v1.2 multi singbox urltest group" "$TMP/r3/client/sing-box-client.json" <<'PY'
 import json, sys
 obs = json.load(open(sys.argv[1]))["outbounds"]
@@ -275,7 +275,7 @@ assert ut and ut[0]["tag"] == "windrush-auto" and len(ut[0]["outbounds"]) == 3
 PY
 O="$TMP/r6"
 run_case "r6 single node direct" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 1
-check "single node: no url-test group" not_grep_q "风驰自动优选" "$O/client/mihomo-proxies.yaml"
+check "single node: no url-test group" not_grep_q "🚀 节点选择" "$O/client/mihomo-proxies.yaml"
 
 echo "== v1.2 windrush status/check =="
 P=$((21000 + $$ % 8000))
@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.2.1" bash -c "./server/windrush --version | grep -q '3.2.1'"
+check "windrush --version is 3.3.0" bash -c "./server/windrush --version | grep -q '3.3.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1192,7 +1192,9 @@ check "bench svg exists" test -f docs/assets/bench-compare.svg
 check "architecture svg exists" test -f docs/assets/architecture.svg
 check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
-check "VERSION is 3.2.1" bash -c "[ \"\$(cat VERSION)\" = 3.2.1 ]"
+check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
+check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
+check "VERSION is 3.3.0" bash -c "[ \"\$(cat VERSION)\" = 3.3.0 ]"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
