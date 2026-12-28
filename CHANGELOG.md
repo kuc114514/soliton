@@ -3,6 +3,15 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.4.0 — proxy-providers 订阅覆盖版
+
+每日改进：与 agy 讨论定版，Muse 落地。向后兼容 v3.3.1，不改服务端端口/密码/协议；无 `proxy-providers` 的订阅覆写输出与 v3.3.1 一致。
+
+- 真问题：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并、Sub-Store 等常见形态）覆写后 🔗 前置中转无真实前置、⚡ 自动池只剩 `DIRECT`，relay 静默退化为直连 VPS 且无提示，机场节点在任何组里都选不到，与「通用多机场」宣称不符（已 node 实测复现）。
+- 覆写脚本三处同步（FlClash/Clash Verge 模板 + 生成器）：收集被原分组 `use` 引用的 provider（过滤悬空引用；`include-all-providers`/`include-all` 或无任何引用时取全部已定义 provider），注入 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动的 `use`，并带与内联信息节点同一正则源的 `exclude-filter`（只作用于 provider 节点，不误伤风驰/内联节点）。
+- ⚡ 自动对 provider 节点不做香港/亚太地区 filter（覆写时看不到 provider 节点名，filter 命中为空会成空组；url-test 测到 VPS 探针的真实延迟选最快）；有 provider 且无内联真实节点时省略 `proxies`、绝不放 `DIRECT` 兜底。混合订阅（内联+provider）内联地区池与 `use` 并存。
+- 边界：provider 远程拉取失败/下发空订阅时静态脚本无法兜底，依赖 provider 本身正常更新；不以注入 DIRECT 冒充可用。
+
 ## v3.3.1 — 两分组映射治本版
 
 agy 设计、Muse 落地。每日改进：三个已实测复现的真问题同主题收口，向后兼容 v3.3.0，不改服务端端口/密码/协议。

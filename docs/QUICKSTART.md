@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于风驰 WindRush v3.3.1：直连优先全覆盖 + 两分组通用多机场脚本（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
+> 适用于风驰 WindRush v3.4.0：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 

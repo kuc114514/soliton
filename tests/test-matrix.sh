@@ -854,7 +854,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.3.1" bash -c "./server/windrush --version | grep -q '3.3.1'"
+check "windrush --version is 3.4.0" bash -c "./server/windrush --version | grep -q '3.4.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1194,7 +1194,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.3.1" bash -c "[ \"\$(cat VERSION)\" = 3.3.1 ]"
+check "VERSION is 3.4.0" bash -c "[ \"\$(cat VERSION)\" = 3.4.0 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1230,6 +1230,34 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
     rules:["DOMAIN,ads.example,广告拦截","GEOIP,CN,国内直连,no-resolve","MATCH,漏网之鱼"]});
   assert.deepStrictEqual(out.rules,["DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
   assert.deepStrictEqual(out["proxy-groups"].find(g=>g.name==="⚡ 自动").proxies,["香港 01","日本 01","日本 02"]);
+}'
+fi
+
+echo "== v3.4.0 proxy-providers subscription =="
+check "provider use in templates+gen" bash -c "grep -q providerNames client/flclash-override.js && grep -q providerNames client/clash-verge-override.js && grep -q providerNames server/lib/gen_clients.py"
+if command -v node >/dev/null 2>&1; then
+  check "proxy-providers node test" node -e '
+const fs=require("fs"),assert=require("assert");
+for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
+  const fn=(function(){return eval(fs.readFileSync(f,"utf8").replace("__VPS_IP__","203.0.113.10").replace("__PASSWORD_9080__","x")+";main");})();
+  const grp=(out,n)=>out["proxy-groups"].find(g=>g.name===n);
+  let out=fn({proxies:[],"proxy-providers":{airportA:{type:"http"},unused:{type:"http"}},
+    "proxy-groups":[{name:"手动",type:"select",use:["airportA","ghost"]}],rules:["MATCH,手动"]});
+  assert.deepStrictEqual(grp(out,"🚀 节点选择").use,["airportA"]);
+  assert.deepStrictEqual(grp(out,"🔗 前置中转").use,["airportA"]);
+  assert.strictEqual(grp(out,"⚡ 自动").proxies,undefined);
+  assert.deepStrictEqual(grp(out,"⚡ 自动").use,["airportA"]);
+  assert.ok(grp(out,"⚡ 自动")["exclude-filter"].indexOf("(?i)")===0);
+  out=fn({proxies:[],"proxy-providers":{a:{type:"http"},b:{type:"file"}},
+    "proxy-groups":[{name:"全部",type:"select","include-all-providers":true}],rules:[]});
+  assert.deepStrictEqual(grp(out,"🚀 节点选择").use,["a","b"]);
+  out=fn({proxies:[{name:"香港 01",type:"ss",server:"a",port:1},{name:"香港 02",type:"ss",server:"b",port:2}],
+    "proxy-providers":{a:{type:"http"}},"proxy-groups":[{name:"手动",type:"select",use:["a"]}],rules:[]});
+  assert.deepStrictEqual(grp(out,"⚡ 自动").proxies,["香港 01","香港 02"]);
+  assert.deepStrictEqual(grp(out,"⚡ 自动").use,["a"]);
+  out=fn({proxies:[],"proxy-providers":null,"proxy-groups":[],"rules":[]});
+  assert.deepStrictEqual(grp(out,"⚡ 自动").proxies,["DIRECT"]);
+  assert.ok(out["proxy-groups"].every(g=>!("use" in g)));
 }'
 fi
 

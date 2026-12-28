@@ -24,7 +24,8 @@ function main(config, profileName) {
     return p;
   });
   // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
-  var infoRe = /剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice/i;
+  var INFO_PATTERN = "剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice";
+  var infoRe = new RegExp(INFO_PATTERN, "i");
   var hkRe = /香港|港|HK|Hong\s?Kong|🇭🇰/i;
   var nearRe = /日本|东京|大阪|JP|Japan|Tokyo|Osaka|新加坡|狮城|SG|Singapore|台湾|台北|TW|Taiwan|Taipei|韩国|首尔|KR|Korea|Seoul|🇯🇵|🇸🇬|🇹🇼|🇰🇷/i;
   var seen = {}, transitNames = [], hkNames = [], nearNames = [];
@@ -39,11 +40,44 @@ function main(config, profileName) {
   var poolNames = hkNames.length >= 2 ? hkNames : (asiaNear.length >= 2 ? asiaNear : transitNames);
   if (poolNames.length === 0) poolNames = ["DIRECT"];
   config.proxies = nodes.concat(original);
+  // proxy-providers 型订阅（v3.4.0）：节点不在 proxies 里、靠分组 use 引用；
+  // 不注入 use 时前置池只剩 DIRECT、中转被静默绕过。收集被原分组 use 引用的
+  // provider（过滤悬空引用），include-all* 或无任何引用时取全部已定义 provider。
+  var providerNames = [];
+  var pp = config["proxy-providers"];
+  if (pp && typeof pp === "object") {
+    var allProviders = [], seenProvider = {};
+    for (var pk in pp) {
+      if (Object.prototype.hasOwnProperty.call(pp, pk) && pp[pk] && typeof pp[pk] === "object") allProviders.push(pk);
+    }
+    var includeAll = false;
+    config["proxy-groups"].forEach(function (og) {
+      if (!og) return;
+      if (og["include-all-providers"] || og["include-all"]) includeAll = true;
+      if (Array.isArray(og.use)) og.use.forEach(function (u) {
+        if (allProviders.indexOf(u) !== -1 && !seenProvider[u]) { seenProvider[u] = 1; providerNames.push(u); }
+      });
+    });
+    if (includeAll || providerNames.length === 0) providerNames = allProviders;
+  }
+  var excludeFilter = "(?i)" + INFO_PATTERN;
   // 只留两个可见组：🚀 节点选择（全部节点）+ 🔗 前置中转（⚡自动/手动）
-  var groups = [{ name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) }];
+  // exclude-filter 只作用于 use 引用的 provider 节点，不影响 proxies 里的风驰/内联节点；
+  // ⚡ 自动对 provider 不做地区 filter（看不到节点名，filter 为空会成空组），
+  // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
+  var mainGroup = { name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) };
+  if (providerNames.length) { mainGroup.use = providerNames; mainGroup["exclude-filter"] = excludeFilter; }
+  var groups = [mainGroup];
   if (MODE === "relay") {
-    groups.push({ name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) });
-    groups.push({ name: "⚡ 自动", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames });
+    var frontGroup = { name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) };
+    var autoGroup = { name: "⚡ 自动", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames };
+    if (providerNames.length) {
+      frontGroup.use = providerNames; frontGroup["exclude-filter"] = excludeFilter;
+      autoGroup.use = providerNames; autoGroup["exclude-filter"] = excludeFilter;
+      if (transitNames.length === 0) delete autoGroup.proxies;
+    }
+    groups.push(frontGroup);
+    groups.push(autoGroup);
   }
   // 订阅原分组移除：直连组->DIRECT、拦截组->REJECT、其余->主组，避免国内绕海外/广告走住宅
   var groupMap = {};

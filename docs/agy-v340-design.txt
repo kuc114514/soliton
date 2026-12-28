@@ -1,0 +1,112 @@
+以下为 **WindRush 2026-12-28 改进任务单** 的指挥决策，Muse 按此直接落地。
+
+---
+
+### 1. 主题评估与版本号：**成立，发版 `v3.4.0`**
+
+- **立项结论**：完全成立，是高优先级的真问题。`proxy-providers` 型订阅下 `⚡ 自动` 静默退化为 `["DIRECT"]` 属于功能失效+无提示绕过中转，且直接影响“通用多机场”的核心定位。
+- **版本号定为 `v3.4.0`**（Minor 而非 `v3.3.2`）：
+  - 本次不只是修边界 Bug，而是为覆写引擎新增了一整类订阅架构的支持（`proxy-providers` 发现、`use` 注入、`exclude-filter` 联动、provider 探测策略），属于**向后兼容的新能力覆盖**，按 SemVer 升 Minor 更准确。
+
+---
+
+### 2. `proxy-providers` 收集规则（三级判定 + 悬空过滤）
+
+先校验 `config["proxy-providers"]` 为非 `null` 普通对象，提取所有**有效键** `allKeys`（键对应的值必须是非 `null` 对象，排除空值/坏配置）。若 `allKeys.length === 0`，直接返回 `[]`（保证无 provider 订阅走原路径，输出与 `v3.3.1` 逐字一致）。
+
+当 `allKeys.length > 0` 时，按以下优先级收集并**去重保序**：
+
+1. **`include-all` 优先**：若原 `config["proxy-groups"]`（数组）中任意分组包含 `g["include-all-providers"] === true || g["include-all"] === true`，直接返回 `allKeys`。
+2. **显式 `use` 其次**：扫描原 `config["proxy-groups"]` 中所有分组的 `g.use`（数组），仅收集**存在于 `allKeys` 中的名称**（用 `Object.prototype.hasOwnProperty.call` 校验，**必须过滤悬空引用**，否则 Mihomo 会因 `use` 指向不存在的 provider 直接报错无法启动）。
+3. **无引用兜底全量**：若原配置没有 `proxy-groups`、`proxy-groups` 为空，或扫描完既无 `include-all*` 也没有任何有效 `use` 命中，但 `allKeys.length > 0`，则**兜底返回 `allKeys`**。
+   - **理由**：风驰覆写会接管并替换全部策略组；很多多机场聚合片段/Sub-Store 输出只定义 `proxy-providers` 而不写 `proxy-groups`。有显式 `use` 时尊重原配置意图（不强拉未启用的备用 provider），完全没写 `use` 时兜底全量保证开箱即用。
+
+---
+
+### 3. `⚡ 自动` Filter 取舍、探测参数与空组/环路防护
+
+#### 3.1 不做地区 filter：**同意采纳**
+- 静态覆写阶段看不到远程 provider 节点名与数量，强加香港/亚太 `filter` 一旦命中为空，Mihomo 会直接报错或形成运行时空组；
+- `⚡ 自动` 测的是到风驰 VPS 探针的真实端到端延迟，实测本身比名称猜测更可靠；
+- 内联池继续保持 `v3.3.1` 地区筛选逻辑不变（混合订阅下内联池与 `use` 共存融合）。
+
+#### 3.2 探测参数优化（仅 `hasProviders` 分支生效，确保无 provider 与 `v3.3.1` 逐字一致）
+当 `providers.length > 0` 时，对 `⚡ 自动` 调整如下：
+- **`lazy: true`**（必加）：无流量使用 `⚡ 自动` 时不触发探测，避免用户手动选了固定中转或闲置时对 100+ provider 节点持续打探针；
+- **`interval: 300`**（由 180s 放宽至 300s）：降低大节点池对 VPS 探针的周期并发压力；
+- **`expected-status`**：核对现行风驰 VPS 探针 URL 的真实 HTTP 返回码：
+  - 返回 204 → 加 `expected-status: "204"`；
+  - 返回 200 → 加 `expected-status: "200"`；
+  - 兼容不确定场景 → `"200/204"`。
+  （Mihomo 默认把 404/502 等任意 HTTP 响应都算测速成功，加上可防异常响应误判为最低延迟。）
+
+#### 3.3 空组与自循环风险排查（落地必防）
+1. **无内联真实节点时省略 `proxies` 键**：当 `hasProviders === true` 且内联真实节点池为空（包括 `proxies: []` 或内联全为信息节点被筛空）时，`⚡ 自动` **直接省略 `proxies` 属性**（既不塞 `"DIRECT"`，也不要写 `proxies: []` 空数组，避免部分客户端/Mihomo 校验器拒收空数组）。
+2. **`exclude-filter` 作用域确认**：Mihomo 中 `exclude-filter` **仅作用于 `use`（provider）节点**，不影响 `proxies` 里的内联节点（风驰节点和内联中转池不受误伤）。
+3. **防 `dialer-proxy` 自循环**：如果用户的 provider 里恰好混入了风驰自身节点，放进 `🔗 前置中转` / `⚡ 自动` 会形成 `风驰节点 -> 前置中转 -> 风驰节点` 环路。
+   - 落地要求：核对风驰节点的精确命名前缀（如 `WindRush` / 现有固定前缀），在 `🔗 前置中转` 和 `⚡ 自动` 的 `exclude-filter` 尾部追加该精确前缀（不要用过于宽泛的词），`🚀 节点选择` 的 `exclude-filter` 仅排信息节点。
+4. **运行期外部空池说明**：若远程 provider 拉取失败或机场下发空订阅，静态脚本无法兜底；在 README 中注明依赖 provider 正常拉取即可，绝不以注入 `"DIRECT"` 作为兜底。
+
+---
+
+### 4. `exclude-filter` 正则原文与同步写法（Go RE2 安全 + 单一事实来源）
+
+#### Go RE2 注意点
+- 必须用 **`(?i)`** 内联前缀实现大小写不敏感（YAML 无 `/i` 标志）；
+- **严禁**使用前瞻/后顾 `(?=...)` `(?!...)` 和反向引用（RE2 不支持，会导致 Mihomo 加载失败）；
+- **不用反引号 `` ` `` 分隔多正则**（单条 `(?i)...|...` 可读性最好且避免与字符串转义纠缠）；
+- **不依赖 emoji 匹配**（`🔥`/`⚡`/`⚠️` 易误杀正常高速/专线节点）；
+- **避开高误杀裸词**：禁止裸写 `倍率`（会杀 `香港 0.5倍率`）、`Plan`（会杀美国 `Plano` 机房）、`GB`（英国 ISO 码）、`最新`/`更新`、`节点`/`线路`。
+
+#### 单一事实来源（SSOT）可直接落地代码（ES5 兼容）
+在 `client/flclash-override.js`、`client/clash-verge-override.js` 及 `gen_clients.py` 模板中，用同一份 `INFO_PATTERN` 派生 `infoRe` 与 `excludeFilter`，保证永不漂移：
+
+```javascript
+var INFO_PATTERN = "剩余|流量|到期|过期|套餐|重置|续费|官网|网址|域名|发布页|通知|公告|群组|频道|客服|工单|防失联|失联|返利|邀请|维护|故障|异常|超时|禁用|暂停|限速|倍率说明|使用说明|教程|客户端|订阅|更新订阅|过滤|请更新|联系|距离下次|下次重置|Expire|Traffic|Reset|Remain|Renew|Website|Telegram|Notice|Support|Subscribe|Subscription|Bandwidth|Account|https?://|www\\.";
+var infoRe = new RegExp(INFO_PATTERN, "i");
+var providerExcludeFilter = "(?i)" + INFO_PATTERN;
+```
+
+> **Muse 落地核对项**：
+> 1. 对比现有 `infoRe`，确保老版本里已覆盖的有效信息词**只增不减**（若老 `infoRe` 里有上面未列出且无误杀、RE2 合法的词，补进 `INFO_PATTERN`；若老 `infoRe` 含有 RE2 不支持语法或误杀词则同步清洗）；
+> 2. 若需防自循环，给前置组和自动组单独拼接：
+>    `var transitExcludeFilter = providerExcludeFilter + "|<风驰精确节点前缀>";`
+> 3. 在 `gen_clients.py` Python 字符串模板里注意 `\\.` 的双层转义，确保最终生成的 JS 里输出的是 `www\\.`（运行态正则为 `www\.`）。
+
+---
+
+### 5. 验收标准与回滚方案
+
+#### 验收标准（全部通过方可打 `v3.4.0` tag）
+1. **零回归（向后兼容）**：
+   - 原有 204 项测试 100% 通过；
+   - 无 `proxy-providers` 订阅（relay / direct / 含内联节点 / 空节点）覆写输出与 `v3.3.1` **逐字一致**。
+2. **三处同步 + ES5 校验**：
+   - `client/flclash-override.js`（`const main`）、`client/clash-verge-override.js`（`function main`）、`gen_clients.py` 模板三处逻辑一致；
+   - ES5 语法合法（无箭头函数、模板字符串、可选链、解构），Node 直接执行通过。
+3. **新增测试矩阵（至少覆盖以下 9 类场景）**：
+   - 纯 provider + `use`（relay 模式）：`🚀` 含风驰 + `use` + `exclude-filter`；`🔗` `proxies: ["⚡ 自动"]` + `use` + `exclude-filter`；`⚡ 自动` **无 `proxies` 字段（绝无 `DIRECT`）**、`use`、`exclude-filter`、`lazy: true`、`interval: 300`；
+   - 纯 provider + `use`（direct 模式）：仅 `🚀` 加 `use` + `exclude-filter`，不建 `🔗` 与 `⚡ 自动`；
+   - 多 provider 部分 `use`：只收被引用的有效键，去重保序，自动过滤悬空 `use`；
+   - `include-all-providers: true` 和 `include-all: true`：收集全部有效键；
+   - 纯 `proxy-providers` 无 `proxy-groups` / 空 `proxy-groups` 兜底：自动收集全部有效键，不退化为 `DIRECT`；
+   - 混合订阅（内联真实节点 + provider）：`⚡ 自动` 同时保留内联地区池 `proxies` 与 `use` + `exclude-filter`；
+   - 内联全为信息节点 + provider：`⚡ 自动` 筛空内联后省略 `proxies`（不塞 `DIRECT`），仅保留 `use`；
+   - 异常输入容错：`proxy-providers` 为 `null` / `{}` / 含 `null` 条目，不抛异常；
+   - 正则正反向测试：信息节点（`剩余流量：100GB`、`套餐到期：2027-01-01`、`https://example.com` 等）全命中；真实节点（`香港 01 [2x]`、`香港 0.5倍率`、`美国 Plano 01`、`英国 GB 01`、`🔥 香港 IPLC`）零误杀；Go RE2 语法合法。
+4. **内核配置校验（环境允许时必跑）**：
+   - 用 `mihomo -t` 校验纯 provider 与混合订阅的覆写产物，确认 0 error、无空组/正则报错。
+5. **发布与同步边界**：
+   - README 全局同步（补充 `proxy-providers` 型订阅兼容说明与 `v3.4.0` 变更记录）；
+   - 不改动服务端端口/密码/协议；不自动发博客与 Threads；
+   - 为 Chen 手机端脚本产出独立补丁但不替他应用。
+
+#### 回滚方案
+- 本次改动 100% 限于客户端覆写脚本、生成器模板、测试与文档，**零服务端影响**。
+- 若实机客户端（FlClash / Clash Verge）出现意外兼容问题（例如特定老内核版本拒收省略 `proxies` 的 `url-test` 组或 `exclude-filter` 解析异常）：
+  1. **仓库回滚**：`git revert <v3.4.0-commit>` 切回 `v3.3.1` 行为，验证 204 项测试全过，必要时发 `v3.4.1` 热修；
+  2. **客户端瞬时止血**：在 FlClash / Clash Verge 中直接切回 `v3.3.1` 覆写脚本即可恢复，无需触碰 VPS 服务端。
+
+---
+
+决策完毕，交由 Muse 落地实现、补测并汇报验收结果。
