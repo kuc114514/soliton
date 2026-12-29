@@ -47,7 +47,7 @@ check "sing-box-client valid" python3 -m json.tool "$O/client/sing-box-client.js
 check "sub decodes to uris" bash -c "base64 -d '$O/client/sub-base64.txt' | diff - '$O/client/uris.txt'"
 check "probe fixed path" grep_q "probe_path=/generate_204" "$O/config.env"
 check "server mux padding false" grep_q '"padding": false' "$O/sing-box.json"
-check "client tolerance 100 anti-flap" grep_q "tolerance: 100" "$O/client/flclash-override.js"
+check "client tolerance 40 laminar" grep_q "tolerance: 40" "$O/client/flclash-override.js"
 check "credentials 600" bash -c "[ \"\$(stat -c %a '$O/credentials.txt')\" = 600 ]"
 check "nodes.json 600" bash -c "[ \"\$(stat -c %a '$O/nodes.json')\" = 600 ]"
 if command -v node >/dev/null 2>&1; then
@@ -856,7 +856,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "soliton --version is 3.6.1" bash -c "./server/windrush --version | grep -q '3.6.1'"
+check "soliton --version is 3.6.2" bash -c "./server/windrush --version | grep -q '3.6.2'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1196,7 +1196,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.6.1" bash -c "[ \"\$(cat VERSION)\" = 3.6.1 ]"
+check "VERSION is 3.6.2" bash -c "[ \"\$(cat VERSION)\" = 3.6.2 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1230,7 +1230,7 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
       {name:"国内直连",type:"select",proxies:["直连组"]},{name:"直连组",type:"select",proxies:["DIRECT"]},
       {name:"漏网之鱼",type:"select",proxies:["代理组","DIRECT"]},{name:"代理组",type:"select",proxies:["香港 01"]}],
     rules:["DOMAIN,ads.example,广告拦截","GEOIP,CN,国内直连,no-resolve","MATCH,漏网之鱼"]});
-  assert.deepStrictEqual(out.rules,["AND,((NETWORK,UDP),(DST-PORT,443)),REJECT","DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
+  assert.deepStrictEqual(out.rules,["DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
   assert.deepStrictEqual(out["proxy-groups"].find(g=>g.name==="⚡ 自动").proxies,["香港 01","日本 01","日本 02"]);
 }'
 fi
@@ -1263,13 +1263,13 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
 }'
 fi
 
-echo "== v3.6.0 core audit fixes (agy) =="
+echo "== v3.6.2 Soliton Laminar (agy) =="
 check "no keepwarm group generated" bash -c "! grep -q 'WindRush-KeepWarm.*url-test' client/flclash-override.js"
-check "smux bounded max-streams" bash -c "grep -q 'max-streams' client/flclash-override.js && ! grep -q 'max-connections' client/flclash-override.js"
+check "laminar wide slots no max-streams" bash -c "grep -q SOLITON_LAMINAR client/flclash-override.js && grep -q 'max-connections.: 6' client/flclash-override.js && ! grep -q 'max-streams.: 4' client/flclash-override.js"
 check "kernel fast-fail" bash -c "grep -q 'tcp_retries2 = 6' server/lib/kernel.sh && grep -q 'initcwnd 16' server/lib/kernel.sh"
-check "quic reject rule" grep_q "DST-PORT,443" client/flclash-override.js
+check "no quic reject injection" bash -c "! grep -q 'rules.unshift(quicRule)' client/flclash-override.js"
 if command -v node >/dev/null 2>&1; then
-  check "core audit node test" node -e '
+  check "laminar node test" node -e '
 const fs=require("fs"),assert=require("assert");
 for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   const src=fs.readFileSync(f,"utf8").replace("__VPS_IP__","203.0.113.10").replace("__PASSWORD_9080__","x");
@@ -1280,14 +1280,24 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   let out=load(src)(base());
   assert.strictEqual(grp(out,"WindRush-KeepWarm"),undefined);
   const auto=grp(out,"⚡ 自动");
-  assert.strictEqual(auto.tolerance,100); assert.strictEqual(auto.interval,300); assert.strictEqual(auto.lazy,true);
-  assert.strictEqual(auto["max-failed-times"],2);
-  const node=out.proxies.find(p=>p.name==="⚡ Soliton 落地");
-  assert.strictEqual(node.smux["max-streams"],4);
-  assert.ok(!("max-connections" in node.smux));
-  assert.strictEqual(out.rules[0],"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+  assert.strictEqual(auto.tolerance,40); assert.strictEqual(auto.interval,180); assert.strictEqual(auto.lazy,false);
+  const lb=grp(out,"⚡ Soliton 落地");
+  assert.strictEqual(lb.type,"load-balance"); assert.strictEqual(lb.strategy,"round-robin"); assert.strictEqual(lb.hidden,true);
+  assert.deepStrictEqual(lb.proxies,["⚡ Soliton 落地 ·1","⚡ Soliton 落地 ·2","⚡ Soliton 落地 ·3"]);
+  for(const cn of lb.proxies){ const node=out.proxies.find(p=>p.name===cn);
+    assert.strictEqual(node.smux["max-connections"],6); assert.strictEqual(node.smux["min-streams"],1);
+    assert.strictEqual(node.smux["only-tcp"],true); assert.ok(!("max-streams" in node.smux)); }
+  assert.ok(!out.rules.some(r=>r.includes("DST-PORT,443")));
+  const first=JSON.stringify(out);
   out=load(src)(out);
-  assert.strictEqual(out.rules.filter(r=>r.includes("DST-PORT,443")).length,1);
+  assert.strictEqual(JSON.stringify(out),first);
+  const off=load(src.replace("var SOLITON_LAMINAR = true","var SOLITON_LAMINAR = false"))(base());
+  assert.strictEqual(grp(off,"⚡ Soliton 落地"),undefined);
+  assert.strictEqual(off.proxies.find(p=>p.name==="⚡ Soliton 落地").smux["max-connections"],4);
+  const direct=load(src.replace("var MODE = \"relay\"","var MODE = \"direct\""))(base());
+  assert.strictEqual(grp(direct,"🔗 前置中转"),undefined);
+  assert.strictEqual(grp(direct,"⚡ Soliton 落地").type,"load-balance");
+  assert.ok(direct.proxies.filter(p=>p.name.includes("·")).every(p=>!("dialer-proxy" in p)));
 }'
 fi
 

@@ -172,6 +172,7 @@ var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
 var CLIENT_MUX = {"true" if meta["client_mux"] else "false"}; // 高丢包关 mux: install --client-mux off
+var SOLITON_LAMINAR = true; // Soliton Laminar 孤波层流：false 退回单池基线
 var NODES = [
 {nodes_js}
 ];
@@ -186,11 +187,33 @@ var EXTRA = {extra_js};
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
-  var nodes = NODES.map(function (n) {{
-    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-streams": 4, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
-    if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
-    return p;
+  var laminar = CLIENT_MUX && SOLITON_LAMINAR;
+  var generatedNames = {{}};
+  NODES.forEach(function (n) {{
+    generatedNames[n.name] = 1;
+    for (var k = 1; k <= 3; k++) generatedNames[n.name + " ·" + k] = 1;
+  }});
+  var original = config.proxies.filter(function (p) {{ return !generatedNames[p.name]; }});
+  // Soliton Laminar（孤波层流）配置层：每出口 3 克隆 round-robin 轮换换血 +
+  // 每克隆 6 宽槽位（单出口 18 槽）抗大流堵小流；only-tcp 让 UDP/QUIC 原生放行。
+  // 严禁 max-streams（实测证慢）；SOLITON_LAMINAR=false 退回单池 max-connections 4。
+  var nodes = [], laminarGroups = [];
+  NODES.forEach(function (n) {{
+    if (laminar) {{
+      var cloneNames = [];
+      for (var k = 1; k <= 3; k++) {{
+        var cn = n.name + " ·" + k;
+        cloneNames.push(cn);
+        var cp = {{ name: cn, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 1, padding: false, "only-tcp": true }} }};
+        if (MODE === "relay") cp["dialer-proxy"] = "🔗 前置中转";
+        nodes.push(cp);
+      }}
+      laminarGroups.push({{ name: n.name, type: "load-balance", strategy: "round-robin", url: PROBE_URL, interval: 600, timeout: 3000, lazy: true, hidden: true, proxies: cloneNames }});
+    }} else {{
+      var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
+      if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
+      nodes.push(p);
+    }}
   }});
   // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var INFO_PATTERN = "剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice";
@@ -198,6 +221,7 @@ var EXTRA = {extra_js};
   var hkRe = /香港|港|HK|Hong\\s?Kong|🇭🇰/i;
   var nearRe = /日本|东京|大阪|JP|Japan|Tokyo|Osaka|新加坡|狮城|SG|Singapore|台湾|台北|TW|Taiwan|Taipei|韩国|首尔|KR|Korea|Seoul|🇯🇵|🇸🇬|🇹🇼|🇰🇷/i;
   var seen = {{}}, transitNames = [], hkNames = [], nearNames = [];
+  for (var gn in generatedNames) seen[gn] = 1;
   original.forEach(function (p) {{
     var nm = p.name;
     if (!nm || infoRe.test(nm)) return;
@@ -236,10 +260,10 @@ var EXTRA = {extra_js};
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = {{ name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) }};
   if (providerNames.length) {{ mainGroup.use = providerNames; mainGroup["exclude-filter"] = excludeFilter; }}
-  var groups = [mainGroup];
+  var groups = [mainGroup].concat(laminarGroups);
   if (MODE === "relay") {{
     var frontGroup = {{ name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) }};
-    var autoGroup = {{ name: "⚡ 自动", type: "url-test", url: PROBE_URL, interval: 300, tolerance: 100, timeout: 3000, "max-failed-times": 2, lazy: true, hidden: true, proxies: poolNames }};
+    var autoGroup = {{ name: "⚡ 自动", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames }};
     if (providerNames.length) {{
       frontGroup.use = providerNames; frontGroup["exclude-filter"] = excludeFilter;
       autoGroup.use = providerNames; autoGroup["exclude-filter"] = excludeFilter;
@@ -306,7 +330,7 @@ var EXTRA = {extra_js};
   }}
   config["proxy-groups"].forEach(function (og) {{
     if (!og || !og.name) return;
-    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm") return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
     var kind = resolveTarget(og.name, 0, {{}});
     groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   }});
@@ -323,10 +347,9 @@ var EXTRA = {extra_js};
     return parts.join(",");
   }}
   if (config.rules) config.rules = config.rules.map(fixRule);
-  // QUIC 黑洞治本：机场 UDP 不可靠，拒绝 UDP443 强制 0ms 回退 TCP/H2，消除 0.3-3s 回退卡顿
+  // 不屏蔽 QUIC：only-tcp 已让 UDP/QUIC 原生放行；顺手清除旧版注入的 UDP443 拒绝规则
   var quicRule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT";
-  config.rules = config.rules || [];
-  if (config.rules.indexOf(quicRule) === -1) config.rules.unshift(quicRule);
+  config.rules = (config.rules || []).filter(function (r) {{ return r !== quicRule; }});
   if (config["sub-rules"]) {{
     for (var key in config["sub-rules"]) {{
       if (config["sub-rules"][key]) config["sub-rules"][key] = config["sub-rules"][key].map(fixRule);
@@ -339,10 +362,15 @@ var EXTRA = {extra_js};
 
 
 def render_mihomo_yaml(meta):
-    lines = [f"# Soliton v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies", "proxies:"]
+    lines = [f"# Soliton v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies",
+             "# Soliton Laminar 孤波层流：每出口 3 克隆 round-robin 轮换 + 18 宽槽位（client_mux 开时）",
+             "proxies:"]
     udp_s = "true" if meta["udp"] else "false"
+    laminar = bool(meta["client_mux"])
     for n in meta["nodes"]:
-        lines.append(f"  - name: {json.dumps(n['name'], ensure_ascii=False)}")
+      for clone_idx in (range(1, 4) if laminar else [0]):
+        cname = f"{n['name']} ·{clone_idx}" if laminar else n["name"]
+        lines.append(f"  - name: {json.dumps(cname, ensure_ascii=False)}")
         lines.append("    type: ss")
         lines.append(f"    server: {json.dumps(meta['host'])}")
         lines.append(f"    port: {n['port']}")
@@ -350,7 +378,7 @@ def render_mihomo_yaml(meta):
         lines.append(f"    password: {json.dumps(n['password'])}")
         lines.append(f"    udp: {udp_s}")
         if meta["client_mux"]:
-            lines.append("    smux: { enabled: true, protocol: h2mux, max-streams: 4, padding: false, only-tcp: true }")
+            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 6, min-streams: 1, padding: false, only-tcp: true }")
         else:
             lines.append("    smux: { enabled: false }  # 高丢包关 mux（--client-mux off），避免队头阻塞")
         if meta["mode"] == "relay":
@@ -415,11 +443,10 @@ def render_mihomo_yaml(meta):
             '  - name: "⚡ 自动"',
             "    type: url-test",
             f"    url: {json.dumps(probe_url(meta))}",
-            "    interval: 300",
-            "    tolerance: 100",
-            "    timeout: 3000",
-            "    max-failed-times: 2",
-            "    lazy: true",
+            "    interval: 180",
+            "    tolerance: 40",
+            "    timeout: 2500",
+            "    lazy: false",
             "    hidden: true",
             "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
         ]
@@ -428,14 +455,27 @@ def render_mihomo_yaml(meta):
             f'  - name: "{auto_name}"',
             "    type: url-test",
             '    url: "https://www.gstatic.com/generate_204"',
-            "    interval: 300",
-            "    tolerance: 100",
-            "    timeout: 3000",
-            "    max-failed-times: 2",
-            "    lazy: true",
+            "    interval: 180",
+            "    tolerance: 40",
+            "    timeout: 2500",
+            "    lazy: false",
             "    hidden: true",
             f"    proxies: [{names}]",
         ]
+    if laminar:
+        for n in meta["nodes"]:
+            clones = ", ".join(json.dumps(f"{n['name']} ·{k}", ensure_ascii=False) for k in range(1, 4))
+            groups += [
+                f"  - name: {json.dumps(n['name'], ensure_ascii=False)}",
+                "    type: load-balance",
+                "    strategy: round-robin",
+                f"    url: {json.dumps(probe_url(meta) if relay else 'https://www.gstatic.com/generate_204')}",
+                "    interval: 600",
+                "    timeout: 3000",
+                "    lazy: true",
+                "    hidden: true",
+                f"    proxies: [{clones}]",
+            ]
     lines += ["proxy-groups:"] + groups
     if meta["srs_routing"]:
         final = "🚀 节点选择"
@@ -467,7 +507,7 @@ def render_singbox_client(meta):
         }
         if meta["client_mux"]:
             ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                               "max_streams": 4, "padding": False}
+                               "max_connections": 6, "min_streams": 1, "padding": False}
         if not meta["udp"]:
             ob["network"] = "tcp"
         if meta["mode"] == "relay":

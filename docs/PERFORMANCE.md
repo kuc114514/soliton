@@ -67,3 +67,15 @@ Top3 A/B：A住宅同区粘性 B h2mux池化参数 C 内核+乐观DNS。全文 d
 
 ## 核心审计整治（agy 2026-12-29，Chen：解决核心问题不改莫名其妙的）
 问题按严重度：1长连接队头阻塞越用越卡(TCP-over-TCP级联HoL+cwnd塌陷+bufferbloat+保温组锁死劣化连接+NAT钉死) 2半死假活(retries2默认15判死13分钟) 3机场单路径切换毁连接池(tolerance40晚高峰误切) 4initcwnd32晚高峰突发丢包 5住宅1.5s四跳 6冷启动 7DNS 8QUIC黑洞 9单点。v3.6.0落地P0五项：砍保温组、smux max-streams4有界、retries2=6+缓冲4MB、initcwnd16+前置止抖tolerance100、UDP443 REJECT。机制模拟：HoL波及100%->20%，假活判死805s->13s。全文 docs/agy-core-audit.txt
+
+## v3.6.2 Soliton Laminar（孤波层流）实测与诚实边界
+
+三层证据分开看，不把机制模拟当实网收益：
+
+| 层级 | 内容 | 证据 | 边界 |
+|---|---|---|---|
+| 已实测落地（默认启用） | 3 克隆 round-robin 轮换 + 18 宽槽位 + only-tcp + 前置 tolerance40/interval180/lazy false + 不屏蔽 QUIC | mihomo A/B：空载 P50 396→311ms；吞吐 12.95→13.51Mbps；6 大流背压小流旧 P90 5001ms→新 max 570–680ms | 只治隧道复用层队头阻塞/老化排空/协议隔离；物理带宽打满的上游队列配置层钳不住（无 per-flow rwnd） |
+| 机制级验证（默认关闭） | shadow/ α 闭环 W=α·C·RTTmin/N（α∈[1.0,1.15]）+ 影子观测 + continuity 活迁移原型 | 20Mbps/40ms/2.5MB 深队列：交互 P99 1050→49–52ms，吞吐损 0.4–0.7%，盲区回退 2.71s | 用户态等效瓶颈仿真，非真实 ISP/BBR 数据；思想有 CAKE/CoDel、MPTCP、QUIC migration 先验，不宣称原理发明 |
+| 尚未验证（v3.7.0 门槛） | 真实设备公网闭环、晚高峰长测 | soak/ 采样工具就绪 | 排队窗口 R_ctrl 真值、120 分钟晚高峰长测未做，未过门槛不默认启用 |
+
+v3.6.0 客户端三项（max-streams 4 / tolerance100·interval300·lazy / UDP443 REJECT）已被实测证慢，v3.6.2 已纠偏，勿再照旧参数配置。

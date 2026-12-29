@@ -2,3 +2,7 @@ out/
 credentials.txt
 __pycache__/
 *.pyc
+soak/runs/
+soak/dist/
+soak/pkg-src/
+shadow/closed_loop_matrix.log

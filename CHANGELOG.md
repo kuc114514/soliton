@@ -3,6 +3,28 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.6.2 — Soliton Laminar（孤波层流）配置层落地 + v3.6.0 客户端纠偏
+
+向后兼容 v3.6.1，服务端端口/密码/协议零变更；全覆盖底座与 v3.6.0 服务端内核治本项（`tcp_retries2=6`、`initcwnd 16`、4MB 缓冲、砍保温组）全部保留。
+
+### 变更与修复（已实测，默认启用）
+- **控制器命名 Soliton Laminar（孤波层流）并落地配置层**（FlClash / Clash Verge 模板 + `gen_clients.py` 三处同步，direct 与 relay 通用）：
+  - 每加速出口 3 克隆 + 隐藏 `load-balance (round-robin)` 组，新流轮换分散、老化连接空闲自然排空，长连接不断流、出口 IP 一致、可见组不变；
+  - `smux` 宽槽位：`max-connections: 6`、`min-streams: 1`、`only-tcp: true`、`padding: false`（单出口 18 槽，TCP 与 UDP/QUIC 分池），移除 v3.6.0 实测证慢的 `max-streams: 4`（sing-box 客户端同步 `max_connections: 6 / min_streams: 1`；Mihomo YAML 同步克隆轮换）；
+  - 覆写脚本顶部 `SOLITON_LAMINAR = true`，改 `false` 退回单池基线（`max-connections: 4`）。
+- **纠偏 v3.6.0 客户端参数**：前置 ⚡ 自动恢复 `tolerance: 40`、`interval: 180`、`lazy: false`；移除 UDP443 拒绝规则，不再屏蔽 QUIC/HTTP3，旧规则自动清除。
+- **实测证据（mihomo 同链路 A/B）**：空载 P50 `396 → 311 ms`，吞吐 `12.95 → 13.51 Mbps`（无降速），6 大流背压下小流延迟旧 P90 `5001 ms` → 新 max `570–680 ms`。
+
+### 新增实验目录（默认关闭，不接管流量）
+- `shadow/`：Laminar 只读影子观测器（/24 脱敏、无写能力）+ α 闭环控制器原型（W = α·C·RTTmin/N，α∈[1.0,1.15]）+ 闭环 A/B（机制级：20Mbps/40ms/2.5MB 深队列交互 P99 `1050 → 49–52 ms`，吞吐损 `0.4–0.7%`，盲区回退 `2.71 s`）。
+- `soak/`：真实设备只读长测采样与一条命令回环演示。
+- `continuity/`：本地回环双载体活迁移机制原型。
+
+### 诚实边界
+- 配置层无法替原版 mihomo 做 per-flow rwnd 调节，物理带宽打满时的上游队列膨胀仍需传输层闭环；
+- 实验层为机制级验证，真实设备排队窗口与晚高峰公网长测未完成，过门槛再评估 v3.7.0；
+- 底层思想有业界先验（CAKE/CoDel、MPTCP、QUIC migration 等），Soliton 做工程组合、闭环估计与参数标定，不宣称原理发明。
+
 ## v3.6.1 — 改名 Soliton 孤波
 
 - 项目由「风驰 WindRush」改名 **Soliton 孤波**（Chen 2026-12-29 选定）：孤立波穿越拥堵介质不畸变、不失速。仓库迁至 `github.com/kuc114514/soliton`，旧 `windrush` 地址由 GitHub 自动重定向，旧一键命令继续可用。

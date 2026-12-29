@@ -1,0 +1,58 @@
+{
+ "condition": "B1",
+ "n_bulk": 1,
+ "dur": 8,
+ "warmup": 3,
+ "probes_measure": 160,
+ "rtt_p50": 49.61,
+ "rtt_p95": 89.16,
+ "rtt_p99": 98.11,
+ "bulk_mbps": 49.998,
+ "per_flow_mbps": [
+  49.998
+ ],
+ "errors": 0,
+ "transitions": [
+  {
+   "t": 1.5,
+   "from": "OBSERVE",
+   "to": "CLAMP_ACTIVE",
+   "alpha": 1.1,
+   "q_ms": 834.3,
+   "c_est_mbps": 19.3,
+   "r_ctrl": 1.0,
+   "reason": ""
+  },
+  {
+   "t": 16.44,
+   "from": "CLAMP_ACTIVE",
+   "to": "PROBE_CAP",
+   "alpha": 1.15,
+   "q_ms": 1.3,
+   "c_est_mbps": 12.75,
+   "r_ctrl": 1.0,
+   "reason": ""
+  },
+  {
+   "t": 16.94,
+   "from": "PROBE_CAP",
+   "to": "CLAMP_ACTIVE",
+   "alpha": 1.1,
+   "q_ms": 5.0,
+   "c_est_mbps": 17.15,
+   "r_ctrl": 1.0,
+   "reason": ""
+  }
+ ],
+ "state_time_s": {
+  "OBSERVE": 1.5,
+  "CLAMP_ACTIVE": 27.0,
+  "PROBE_CAP": 0.5
+ },
+ "final_alpha": 1.125,
+ "c_est_mbps_max": 19.45,
+ "step_down_mbps_6_14": 9.765,
+ "step_up_mbps_16_24": 18.718,
+ "rtt_median_down_settled_12_16": 47.23,
+ "rtt_median_up_settled_22_28": 50.1
+}

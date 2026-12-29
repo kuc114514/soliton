@@ -3,6 +3,7 @@ var MODE = "relay"; // "relay"=经前置中转 | "direct"=直连VPS
 var VPS = "__VPS_IP__";
 var PROBE_PORT = 18080;
 var CLIENT_MUX = true; // 高丢包改 false
+var SOLITON_LAMINAR = true; // Soliton Laminar 孤波层流：false 退回单池基线
 var NODES = [
   { name: "⚡ Soliton 落地", port: 9080, password: "__PASSWORD_9080__" },
   // , { name: "⚡ Soliton 出口2", port: 9081, password: "__PASSWORD_9081__" }
@@ -17,11 +18,33 @@ const main = (config) => {
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var original = config.proxies.filter(function (p) { return names.indexOf(p.name) === -1; });
-  var nodes = NODES.map(function (n) {
-    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-streams": 4, padding: false, "only-tcp": true } : { enabled: false } };
-    if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
-    return p;
+  var laminar = CLIENT_MUX && SOLITON_LAMINAR;
+  var generatedNames = {};
+  NODES.forEach(function (n) {
+    generatedNames[n.name] = 1;
+    for (var k = 1; k <= 3; k++) generatedNames[n.name + " ·" + k] = 1;
+  });
+  var original = config.proxies.filter(function (p) { return !generatedNames[p.name]; });
+  // Soliton Laminar（孤波层流）配置层：每出口 3 克隆 round-robin 轮换换血 +
+  // 每克隆 6 宽槽位（单出口 18 槽）抗大流堵小流；only-tcp 让 UDP/QUIC 原生放行。
+  // 严禁 max-streams（实测证慢）；SOLITON_LAMINAR=false 退回单池 max-connections 4。
+  var nodes = [], laminarGroups = [];
+  NODES.forEach(function (n) {
+    if (laminar) {
+      var cloneNames = [];
+      for (var k = 1; k <= 3; k++) {
+        var cn = n.name + " ·" + k;
+        cloneNames.push(cn);
+        var cp = { name: cn, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: { enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 1, padding: false, "only-tcp": true } };
+        if (MODE === "relay") cp["dialer-proxy"] = "🔗 前置中转";
+        nodes.push(cp);
+      }
+      laminarGroups.push({ name: n.name, type: "load-balance", strategy: "round-robin", url: MODE === "relay" ? "http://" + VPS + ":" + PROBE_PORT + "/generate_204" : "http://www.gstatic.com/generate_204", interval: 600, timeout: 3000, lazy: true, hidden: true, proxies: cloneNames });
+    } else {
+      var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true } : { enabled: false } };
+      if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
+      nodes.push(p);
+    }
   });
   // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var INFO_PATTERN = "剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice";
@@ -29,6 +52,7 @@ const main = (config) => {
   var hkRe = /香港|港|HK|Hong\s?Kong|🇭🇰/i;
   var nearRe = /日本|东京|大阪|JP|Japan|Tokyo|Osaka|新加坡|狮城|SG|Singapore|台湾|台北|TW|Taiwan|Taipei|韩国|首尔|KR|Korea|Seoul|🇯🇵|🇸🇬|🇹🇼|🇰🇷/i;
   var seen = {}, transitNames = [], hkNames = [], nearNames = [];
+  for (var gn in generatedNames) seen[gn] = 1;
   original.forEach(function (p) {
     var nm = p.name;
     if (!nm || infoRe.test(nm)) return;
@@ -67,10 +91,10 @@ const main = (config) => {
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = { name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) };
   if (providerNames.length) { mainGroup.use = providerNames; mainGroup["exclude-filter"] = excludeFilter; }
-  var groups = [mainGroup];
+  var groups = [mainGroup].concat(laminarGroups);
   if (MODE === "relay") {
     var frontGroup = { name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) };
-    var autoGroup = { name: "⚡ 自动", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 300, tolerance: 100, timeout: 3000, "max-failed-times": 2, lazy: true, hidden: true, proxies: poolNames };
+    var autoGroup = { name: "⚡ 自动", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames };
     if (providerNames.length) {
       frontGroup.use = providerNames; frontGroup["exclude-filter"] = excludeFilter;
       autoGroup.use = providerNames; autoGroup["exclude-filter"] = excludeFilter;
@@ -137,7 +161,7 @@ const main = (config) => {
   }
   config["proxy-groups"].forEach(function (og) {
     if (!og || !og.name) return;
-    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm") return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
     var kind = resolveTarget(og.name, 0, {});
     groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   });
@@ -154,10 +178,9 @@ const main = (config) => {
     return parts.join(",");
   }
   if (config.rules) config.rules = config.rules.map(fixRule);
-  // QUIC 黑洞治本：机场 UDP 不可靠，拒绝 UDP443 强制 0ms 回退 TCP/H2，消除 0.3-3s 回退卡顿
+  // 不屏蔽 QUIC：only-tcp 已让 UDP/QUIC 原生放行；顺手清除旧版注入的 UDP443 拒绝规则
   var quicRule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT";
-  config.rules = config.rules || [];
-  if (config.rules.indexOf(quicRule) === -1) config.rules.unshift(quicRule);
+  config.rules = (config.rules || []).filter(function (r) { return r !== quicRule; });
   if (config["sub-rules"]) {
     for (var key in config["sub-rules"]) {
       if (config["sub-rules"][key]) config["sub-rules"][key] = config["sub-rules"][key].map(fixRule);

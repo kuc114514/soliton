@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于Soliton 孤波 v3.6.1：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
+> 适用于 Soliton 孤波 v3.6.2（Soliton Laminar 孤波层流默认启用）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 
@@ -42,6 +42,8 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 ```
 
 整段复制下来。⚠️ 脚本里含节点密码，不要发给别人、不要提交到仓库。
+
+> Soliton Laminar（孤波层流）默认启用：每出口 3 克隆轮换 + 18 宽槽位抗大流堵小流，选节点方式不变。如需退回单池，把脚本顶部 `SOLITON_LAMINAR = true` 改为 `false` 重新加载即可。
 
 ## 第三步：导入客户端
 

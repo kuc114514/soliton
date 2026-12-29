@@ -43,11 +43,11 @@
 │      url: http://cp.cloudflare.com/generate_204, interval: 45, tolerance: 25, timeout: 2500, lazy: false
 ├── 🔗 前置中转      (select)   -> [🛡️ 前置·双线热备, ⚡ 前置·主力优选, ⚡ 前置·副线优选, 🇭🇰 前置·香港优选, ...transitNames]
 ├── 🛡️ 前置·双线热备  (fallback) -> [⚡ 前置·主力优选, ⚡ 前置·副线优选]
-│      url: http://96.44.157.189:18080/generate_204, interval: 30, timeout: 2000, lazy: false
+│      url: http://203.0.113.10:18080/generate_204, interval: 30, timeout: 2000, lazy: false
 ├── ⚡ 前置·主力优选  (url-test) -> poolA
-│      url: http://96.44.157.189:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
+│      url: http://203.0.113.10:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
 ├── ⚡ 前置·副线优选  (url-test) -> poolB
-│      url: http://96.44.157.189:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
+│      url: http://203.0.113.10:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
 └── 🇭🇰 前置·香港优选  (url-test) -> hkNames
        url: http://cp.cloudflare.com/generate_204, interval: 120, tolerance: 40, timeout: 4000, lazy: true
 ```

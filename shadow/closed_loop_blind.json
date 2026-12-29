@@ -1,0 +1,48 @@
+{
+ "condition": "B1",
+ "n_bulk": 1,
+ "dur": 8.0,
+ "warmup": 3.0,
+ "probes_measure": 140,
+ "rtt_p50": 1039.05,
+ "rtt_p95": 1046.06,
+ "rtt_p99": 1046.5,
+ "bulk_mbps": null,
+ "per_flow_mbps": [
+  46.44
+ ],
+ "errors": 0,
+ "transitions": [
+  {
+   "t": 1.5,
+   "from": "OBSERVE",
+   "to": "CLAMP_ACTIVE",
+   "alpha": 1.1,
+   "q_ms": 830.8,
+   "c_est_mbps": 19.47,
+   "r_ctrl": 0.992,
+   "reason": ""
+  },
+  {
+   "t": 8.72,
+   "from": "CLAMP_ACTIVE",
+   "to": "BYPASS_FALLBACK",
+   "alpha": 1.0,
+   "q_ms": 1003.5,
+   "c_est_mbps": 19.29,
+   "r_ctrl": 0.102,
+   "reason": "quic-blind-spot"
+  }
+ ],
+ "state_time_s": {
+  "OBSERVE": 1.5,
+  "CLAMP_ACTIVE": 7.2,
+  "BYPASS_FALLBACK": 23.3
+ },
+ "final_alpha": 1.0,
+ "c_est_mbps_max": 19.47,
+ "blind_inject_t": 6.01,
+ "fallback_after_inject_s": 2.71,
+ "blind_mbps_total": 11.69,
+ "recovery_mbps": 19.04
+}

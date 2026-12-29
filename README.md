@@ -2,17 +2,15 @@
 
 # Soliton 孤波
 
-> **改名说明（v3.6.1）**：本项目原名「风驰 WindRush」，2026-12-29 起改名 **Soliton 孤波**——孤立波穿越拥堵介质不畸变、不失速，正是晚高峰抗劣化的隐喻。仓库已迁至 [github.com/kuc114514/soliton](https://github.com/kuc114514/soliton)；旧地址 `github.com/kuc114514/windrush` 由 GitHub 自动重定向到新仓库，旧一键命令/旧链接继续可用。为不破坏已装用户，`WINDRUSH_*` 环境变量、`/etc/windrush/` 配置目录、`windrush` CLI 与服务名保留兼容（新增 `soliton` CLI 别名与 `SOLITON_*` 变量优先），后续小步迭代逐步迁移，不跳版。
-
 **白天谁都快，晚高峰不卡才算数。**
 *Any tunnel is fast at noon. Staying fast through peak-hour congestion is what counts.*
 
-**核心杀器 · 抗劣化引擎（3.x 小步迭代中）**：面向通用直连用户，专治直连 VPS 晚高峰越用越卡、TCP 套 TCP 队头阻塞、半死假活、无故断流。实时采集 RTT / 抖动 / 丢包 / 新流首包算劣化指数，同节点连接换血、UDP 限速切 TCP 兜底、拥塞去复用降级、快速判死恢复（不靠换前置/堆线路）。原型与实测见 [v4/](v4/)（目录名为内部代号，非版本号），随 v3.6 之后的小步版本逐步落地，扎实再发，不跳版、不凑版本。
+**核心杀器 · Soliton Laminar（孤波层流）**：面向通用直连用户，专治晚高峰越用越卡、大流堵小流、长连接老化假活。大流与小流混挤一条连接是湍流，层流把它们分道：每出口 3 克隆轮换换血 + 18 宽槽位零挤兑 + TCP/UDP 协议分层，大流满速跑、小流沿干净层滑过，不畸变、不失速。实验层（影子观测 + α 闭环控窗原型）见 [shadow/](shadow/) 与 [soak/](soak/)，默认关闭，扎实再发、不跳版。
 
-**全覆盖底座（v3.6.1 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
+**全覆盖底座（v3.6.2 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.6.1-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.6.2-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -27,7 +25,7 @@
 
 ![架构](docs/assets/architecture.svg)
 
-> **v3.6.0 核心审计整治版**：agy 全面审计后砍掉 v3.5 保温组（把劣化长连接保活锁死、越用越卡的元凶），smux 改有界 `max-streams: 4` 限制队头阻塞波及面，内核 `tcp_retries2=6` 治半死假活（判死约 13 分钟→13 秒）、`initcwnd 32→16` 防晚高峰突发丢包，前置 url-test 止抖（tolerance 100/interval 300/lazy），屏蔽 UDP443 消除 QUIC 黑洞回退。详见 [CHANGELOG](CHANGELOG.md) 与 docs/agy-core-audit.txt。
+> **v3.6.2 Soliton Laminar（孤波层流）版**：控制器正式命名落地。每加速出口 3 克隆 `round-robin` 轮换换血 + `smux` 宽槽位（`max-connections: 6 / min-streams: 1 / only-tcp`，单出口 18 槽）抗大流堵小流；纠偏 v3.6.0 已证慢的客户端参数（撤 `max-streams: 4`、前置恢复 `tolerance 40 / interval 180 / lazy: false`、不再屏蔽 QUIC），服务端内核治本项（`tcp_retries2=6`、`initcwnd 16`、砍保温组）全部保留。覆写脚本顶部 `SOLITON_LAMINAR = false` 一键退回单池。详见 [CHANGELOG](CHANGELOG.md)。
 >
 > **v3.4.0 proxy-providers 订阅覆盖版**：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并/Sub-Store 常见形态）此前覆写后前置池只剩 DIRECT、中转被静默绕过；现 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动自动注入 `use` + 信息节点 `exclude-filter`，⚡ 自动有 provider 时绝不放 DIRECT。无 provider 的订阅行为与 v3.3.1 一致，仍只留两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -37,8 +35,8 @@
 
 | 默认状态 | 内容 |
 |---|---|
-| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、204 探针固定路径、前置 url-test 容差 40 |
-| **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口 |
+| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、Soliton Laminar 层流（3 克隆轮换 + 18 宽槽位 + only-tcp，不屏蔽 QUIC）、204 探针固定路径、前置 url-test 容差 40 |
+| **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口、`shadow/` 影子观测与 α 闭环原型、`continuity/` 活迁移原型 |
 
 ## 适用场景
 
@@ -296,7 +294,9 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v3.3.1** 两分组映射治本：嵌套分组递归判定、前置池含单个香港、Mihomo 无重名组、tolerance 全客户端统一 40
 - [x] **v3.4.0** proxy-providers 订阅覆盖：use 注入两分组+⚡自动、信息节点 exclude-filter、无内联节点时 ⚡自动 不放 DIRECT
 - [x] **v3.5.0** 隧道保温（v3.6.0 已砍：保活锁死劣化连接）
-- [x] **v3.6.0** 核心审计整治：砍保温组、smux 有界 max-streams、retries2 快速失败、initcwnd 回调、前置止抖、QUIC 黑洞屏蔽
+- [x] **v3.6.0** 核心审计整治：砍保温组、retries2 快速失败、initcwnd 回调（客户端三项参数已于 v3.6.2 纠偏）
+- [x] **v3.6.2** Soliton Laminar（孤波层流）：3 克隆轮换换血 + 18 宽槽位 + only-tcp，纠偏 v3.6.0 客户端参数，实验层 shadow/soak/continuity 入库默认关闭
+- [ ] **v3.7.0 门槛**：真实设备排队窗口数据 + 晚高峰公网长测过关后，α 闭环才评估合入默认链路
 - **性能天花板**（agy 2026-12-27 评估）：直连出口已撞物理 RTT 天花板，调参只能再抠 <8%；住宅出口与晚高峰 P95 仍有真实空间。真实提速项与玄学清单见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
 

@@ -1,0 +1,512 @@
+[
+ {
+  "condition": "A",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 1044.84,
+  "rtt_p95": 1050.37,
+  "rtt_p99": 1051.72,
+  "bulk_mbps": 19.247,
+  "per_flow_mbps": [
+   19.247
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.25,
+  "rtt_p95": 47.95,
+  "rtt_p99": 48.89,
+  "bulk_mbps": 19.207,
+  "per_flow_mbps": [
+   19.207
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 48.84,
+  "rtt_p95": 50.98,
+  "rtt_p99": 51.72,
+  "bulk_mbps": 19.161,
+  "per_flow_mbps": [
+   19.161
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.5,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 836.2,
+    "c_est_mbps": 19.3,
+    "r_ctrl": 0.991,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.5,
+   "CLAMP_ACTIVE": 11.5
+  },
+  "final_alpha": 1.1,
+  "c_est_mbps_max": 19.45,
+  "rep": 0
+ },
+ {
+  "condition": "A",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 1045.73,
+  "rtt_p95": 1050.2,
+  "rtt_p99": 1053.29,
+  "bulk_mbps": 19.235,
+  "per_flow_mbps": [
+   9.703,
+   9.532
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.38,
+  "rtt_p95": 47.82,
+  "rtt_p99": 48.05,
+  "bulk_mbps": 19.241,
+  "per_flow_mbps": [
+   9.624,
+   9.617
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.2,
+  "rtt_p95": 48.07,
+  "rtt_p99": 48.32,
+  "bulk_mbps": 19.108,
+  "per_flow_mbps": [
+   9.548,
+   9.561
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.5,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 834.6,
+    "c_est_mbps": 19.3,
+    "r_ctrl": 1.0,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.5,
+   "CLAMP_ACTIVE": 11.5
+  },
+  "final_alpha": 1.15,
+  "c_est_mbps_max": 19.45,
+  "rep": 0
+ },
+ {
+  "condition": "A",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 199,
+  "rtt_p50": 1050.28,
+  "rtt_p95": 1079.57,
+  "rtt_p99": 1084.18,
+  "bulk_mbps": 19.063,
+  "per_flow_mbps": [
+   4.549,
+   5.048,
+   4.72,
+   4.746
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.27,
+  "rtt_p95": 48.28,
+  "rtt_p99": 52.11,
+  "bulk_mbps": 19.203,
+  "per_flow_mbps": [
+   4.806,
+   4.806,
+   4.799,
+   4.793
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 0
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.31,
+  "rtt_p95": 48.1,
+  "rtt_p99": 48.95,
+  "bulk_mbps": 18.99,
+  "per_flow_mbps": [
+   4.748,
+   4.748,
+   4.754,
+   4.741
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.5,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 834.7,
+    "c_est_mbps": 19.47,
+    "r_ctrl": 0.992,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.5,
+   "CLAMP_ACTIVE": 11.5
+  },
+  "final_alpha": 1.15,
+  "c_est_mbps_max": 19.47,
+  "rep": 0
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.21,
+  "rtt_p95": 47.71,
+  "rtt_p99": 49.22,
+  "bulk_mbps": 19.28,
+  "per_flow_mbps": [
+   19.28
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 48.95,
+  "rtt_p95": 51.5,
+  "rtt_p99": 52.01,
+  "bulk_mbps": 19.168,
+  "per_flow_mbps": [
+   19.168
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.6,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 893.0,
+    "c_est_mbps": 19.3,
+    "r_ctrl": 1.0,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.6,
+   "CLAMP_ACTIVE": 11.4
+  },
+  "final_alpha": 1.1,
+  "c_est_mbps_max": 19.46,
+  "rep": 1
+ },
+ {
+  "condition": "A",
+  "n_bulk": 1,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 1042.41,
+  "rtt_p95": 1055.71,
+  "rtt_p99": 1058.94,
+  "bulk_mbps": 19.266,
+  "per_flow_mbps": [
+   19.266
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.38,
+  "rtt_p95": 48.0,
+  "rtt_p99": 49.38,
+  "bulk_mbps": 19.201,
+  "per_flow_mbps": [
+   9.597,
+   9.604
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.07,
+  "rtt_p95": 47.79,
+  "rtt_p99": 52.19,
+  "bulk_mbps": 19.148,
+  "per_flow_mbps": [
+   9.574,
+   9.574
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.5,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 834.1,
+    "c_est_mbps": 19.3,
+    "r_ctrl": 0.992,
+    "reason": ""
+   },
+   {
+    "t": 12.13,
+    "from": "CLAMP_ACTIVE",
+    "to": "PROBE_CAP",
+    "alpha": 1.15,
+    "q_ms": 4.8,
+    "c_est_mbps": 19.29,
+    "r_ctrl": 1.0,
+    "reason": ""
+   },
+   {
+    "t": 12.63,
+    "from": "PROBE_CAP",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 5.8,
+    "c_est_mbps": 19.29,
+    "r_ctrl": 1.0,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.5,
+   "CLAMP_ACTIVE": 11.0,
+   "PROBE_CAP": 0.5
+  },
+  "final_alpha": 1.1,
+  "c_est_mbps_max": 19.46,
+  "rep": 1
+ },
+ {
+  "condition": "A",
+  "n_bulk": 2,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 199,
+  "rtt_p50": 1043.05,
+  "rtt_p95": 1046.46,
+  "rtt_p99": 1047.45,
+  "bulk_mbps": 19.285,
+  "per_flow_mbps": [
+   9.944,
+   9.341
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ },
+ {
+  "condition": "B0",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.26,
+  "rtt_p95": 47.73,
+  "rtt_p99": 49.03,
+  "bulk_mbps": 19.252,
+  "per_flow_mbps": [
+   4.811,
+   4.818,
+   4.805,
+   4.818
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ },
+ {
+  "condition": "B1",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 46.09,
+  "rtt_p95": 47.84,
+  "rtt_p99": 49.7,
+  "bulk_mbps": 19.134,
+  "per_flow_mbps": [
+   4.78,
+   4.787,
+   4.78,
+   4.787
+  ],
+  "errors": 0,
+  "transitions": [
+   {
+    "t": 1.3,
+    "from": "OBSERVE",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 834.8,
+    "c_est_mbps": 19.47,
+    "r_ctrl": 0.983,
+    "reason": ""
+   },
+   {
+    "t": 12.03,
+    "from": "CLAMP_ACTIVE",
+    "to": "PROBE_CAP",
+    "alpha": 1.15,
+    "q_ms": 5.0,
+    "c_est_mbps": 19.29,
+    "r_ctrl": 1.0,
+    "reason": ""
+   },
+   {
+    "t": 12.53,
+    "from": "PROBE_CAP",
+    "to": "CLAMP_ACTIVE",
+    "alpha": 1.1,
+    "q_ms": 5.5,
+    "c_est_mbps": 19.29,
+    "r_ctrl": 1.0,
+    "reason": ""
+   }
+  ],
+  "state_time_s": {
+   "OBSERVE": 1.3,
+   "CLAMP_ACTIVE": 11.2,
+   "PROBE_CAP": 0.5
+  },
+  "final_alpha": 1.1,
+  "c_est_mbps_max": 19.47,
+  "rep": 1
+ },
+ {
+  "condition": "A",
+  "n_bulk": 4,
+  "dur": 10.0,
+  "warmup": 3.0,
+  "probes_measure": 200,
+  "rtt_p50": 1046.23,
+  "rtt_p95": 1048.59,
+  "rtt_p99": 1049.13,
+  "bulk_mbps": 19.234,
+  "per_flow_mbps": [
+   4.884,
+   4.615,
+   4.753,
+   4.982
+  ],
+  "errors": 0,
+  "transitions": [],
+  "state_time_s": {},
+  "final_alpha": null,
+  "c_est_mbps_max": null,
+  "rep": 1
+ }
+]
