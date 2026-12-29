@@ -5,12 +5,12 @@
 **白天谁都快，晚高峰不卡才算数。**
 *Any tunnel is fast at noon. Staying fast through peak-hour congestion is what counts.*
 
-**核心杀器 · Soliton Laminar（孤波层流）**：面向通用直连用户，专治晚高峰越用越卡、大流堵小流、长连接老化假活。大流与小流混挤一条连接是湍流，层流把它们分道：每出口 3 克隆轮换换血 + 18 宽槽位零挤兑 + TCP/UDP 协议分层，大流满速跑、小流沿干净层滑过，不畸变、不失速。实验层（影子观测 + α 闭环控窗原型）见 [shadow/](shadow/) 与 [soak/](soak/)，默认关闭，扎实再发、不跳版。
+**核心杀器 · Soliton Laminar（孤波层流）**：面向通用直连用户，专治晚高峰越用越卡、大流堵小流、长连接老化假活。大流与小流混挤一条连接是湍流，层流把它们分道：v3.6.3 鼠象分层：默认 safe 纯 SS 防负优化，象流（视频/下载/测速）直通不劫持；laminar3 实验仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组零撕裂）走预热复用池。宽槽位克隆经中转晚高峰实测负优化已废弃，宁可不加也不拖慢。实验层（影子观测 + α 闭环控窗原型）见 [shadow/](shadow/) 与 [soak/](soak/)，默认关闭，扎实再发、不跳版。
 
-**全覆盖底座（v3.6.2 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
+**全覆盖底座（v3.6.3 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.6.2-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.6.3-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -25,7 +25,7 @@
 
 ![架构](docs/assets/architecture.svg)
 
-> **v3.6.2 Soliton Laminar（孤波层流）版**：控制器正式命名落地。每加速出口 3 克隆 `round-robin` 轮换换血 + `smux` 宽槽位（`max-connections: 6 / min-streams: 1 / only-tcp`，单出口 18 槽）抗大流堵小流；纠偏 v3.6.0 已证慢的客户端参数（撤 `max-streams: 4`、前置恢复 `tolerance 40 / interval 180 / lazy: false`、不再屏蔽 QUIC），服务端内核治本项（`tcp_retries2=6`、`initcwnd 16`、砍保温组）全部保留。覆写脚本顶部 `SOLITON_LAMINAR = false` 一键退回单池。详见 [CHANGELOG](CHANGELOG.md)。
+> **v3.6.3 Soliton Laminar 鼠象分层版**：晚高峰实测证伪宽槽位克隆（140 vs 兜底 370 Mbps）与单池复用经中转（170 vs 210），改机制不放弃：默认 safe 纯 SS，safe 230 / laminar3 280 Mbps、视频不卡（单设备晚高峰抽样，非普适承诺）。`LAMINAR_MODE="laminar3"` 开鼠流实验，`QUIC_MODE="reject-media"` 治链式 UDP 黑洞。详见 [CHANGELOG](CHANGELOG.md)。
 >
 > **v3.4.0 proxy-providers 订阅覆盖版**：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并/Sub-Store 常见形态）此前覆写后前置池只剩 DIRECT、中转被静默绕过；现 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动自动注入 `use` + 信息节点 `exclude-filter`，⚡ 自动有 provider 时绝不放 DIRECT。无 provider 的订阅行为与 v3.3.1 一致，仍只留两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -35,7 +35,7 @@
 
 | 默认状态 | 内容 |
 |---|---|
-| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、Soliton Laminar 层流（3 克隆轮换 + 18 宽槽位 + only-tcp，不屏蔽 QUIC）、204 探针固定路径、前置 url-test 容差 40 |
+| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、Soliton Laminar 鼠象分层（默认 safe 纯 SS + only-tcp 鼠流池实验可选，不屏蔽 QUIC）、204 探针固定路径、前置 url-test 容差 40 |
 | **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口、`shadow/` 影子观测与 α 闭环原型、`continuity/` 活迁移原型 |
 
 ## 适用场景
@@ -295,7 +295,8 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v3.4.0** proxy-providers 订阅覆盖：use 注入两分组+⚡自动、信息节点 exclude-filter、无内联节点时 ⚡自动 不放 DIRECT
 - [x] **v3.5.0** 隧道保温（v3.6.0 已砍：保活锁死劣化连接）
 - [x] **v3.6.0** 核心审计整治：砍保温组、retries2 快速失败、initcwnd 回调（客户端三项参数已于 v3.6.2 纠偏）
-- [x] **v3.6.2** Soliton Laminar（孤波层流）：3 克隆轮换换血 + 18 宽槽位 + only-tcp，纠偏 v3.6.0 客户端参数，实验层 shadow/soak/continuity 入库默认关闭
+- [x] **v3.6.2** Soliton Laminar（孤波层流）命名落地，实验层 shadow/soak/continuity 入库默认关闭
+- [x] **v3.6.3** Laminar 鼠象分层：晚高峰实测证伪宽槽位，默认 safe 纯 SS + 鼠流实验开关组 + QUIC 开关
 - [ ] **v3.7.0 门槛**：真实设备排队窗口数据 + 晚高峰公网长测过关后，α 闭环才评估合入默认链路
 - **性能天花板**（agy 2026-12-27 评估）：直连出口已撞物理 RTT 天花板，调参只能再抠 <8%；住宅出口与晚高峰 P95 仍有真实空间。真实提速项与玄学清单见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
