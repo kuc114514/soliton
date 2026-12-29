@@ -34,12 +34,18 @@ def normalize(meta):
     meta.setdefault("chain", {"enabled": False, "remotes": []})
     meta.setdefault("endpoints", [])
     meta.setdefault("protocols", {})
-    meta.setdefault("client_mux", True)
+    meta.setdefault("client_mux", "auto")  # auto: relay关smux direct开
     meta.setdefault("srs_routing", False)
     for n in meta.get("nodes", []):
         n.setdefault("method", "2022-blake3-aes-128-gcm")
     return meta
 
+
+def effective_mux(meta):
+    cm = meta.get("client_mux", "auto")
+    if cm == "auto":
+        return meta.get("mode") != "relay"
+    return bool(cm)
 
 def probe_url(meta):
     if meta.get("probe_port"):
@@ -171,8 +177,9 @@ var MODE = {json.dumps(meta['mode'])};
 var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
-var CLIENT_MUX = {"true" if meta["client_mux"] else "false"}; // 高丢包关 mux: install --client-mux off
-var SOLITON_LAMINAR = true; // Soliton Laminar 孤波层流：false 退回单池基线
+var CLIENT_MUX = {json.dumps(meta["client_mux"])}; // auto: relay关smux direct开
+var LAMINAR_MODE = "safe"; // Soliton Laminar v3.6.3: safe=默认纯SS防负优化; laminar3=鼠象分层实验
+var QUIC_MODE = "allow"; // allow / reject-media(流媒体UDP443回退TCP)
 var NODES = [
 {nodes_js}
 ];
@@ -187,34 +194,28 @@ var EXTRA = {extra_js};
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var laminar = CLIENT_MUX && SOLITON_LAMINAR;
+  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : !!CLIENT_MUX;
+  var laminar3 = LAMINAR_MODE === "laminar3";
   var generatedNames = {{}};
   NODES.forEach(function (n) {{
     generatedNames[n.name] = 1;
     for (var k = 1; k <= 3; k++) generatedNames[n.name + " ·" + k] = 1;
   }});
   var original = config.proxies.filter(function (p) {{ return !generatedNames[p.name]; }});
-  // Soliton Laminar（孤波层流）配置层：每出口 3 克隆 round-robin 轮换换血 +
-  // 每克隆 6 宽槽位（单出口 18 槽）抗大流堵小流；only-tcp 让 UDP/QUIC 原生放行。
-  // 严禁 max-streams（实测证慢）；SOLITON_LAMINAR=false 退回单池 max-connections 4。
-  var nodes = [], laminarGroups = [];
+  // Soliton Laminar v3.6.3 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通;
+  // laminar3 首节点派生鼠流预热池,仅精确交互白名单经开关组入池。宽槽位克隆已废弃。
+  var nodes = [], mousePoolName = null;
   NODES.forEach(function (n) {{
-    if (laminar) {{
-      var cloneNames = [];
-      for (var k = 1; k <= 3; k++) {{
-        var cn = n.name + " ·" + k;
-        cloneNames.push(cn);
-        var cp = {{ name: cn, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 1, padding: false, "only-tcp": true }} }};
-        if (MODE === "relay") cp["dialer-proxy"] = "🔗 前置中转";
-        nodes.push(cp);
-      }}
-      laminarGroups.push({{ name: n.name, type: "load-balance", strategy: "round-robin", url: PROBE_URL, interval: 600, timeout: 3000, lazy: true, hidden: true, proxies: cloneNames }});
-    }} else {{
-      var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
-      if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
-      nodes.push(p);
-    }}
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: effectiveMux ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
+    if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
+    nodes.push(p);
   }});
+  if (laminar3 && NODES.length) {{
+    var mn = NODES[0]; mousePoolName = mn.name + " ·鼠流池";
+    var mp = {{ name: mousePoolName, type: "ss", server: VPS, port: mn.port, cipher: "2022-blake3-aes-128-gcm", password: mn.password, udp: false, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} }};
+    if (MODE === "relay") mp["dialer-proxy"] = "🔗 前置中转";
+    nodes.push(mp);
+  }}
   // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var INFO_PATTERN = "剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice";
   var infoRe = new RegExp(INFO_PATTERN, "i");
@@ -260,7 +261,8 @@ var EXTRA = {extra_js};
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = {{ name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) }};
   if (providerNames.length) {{ mainGroup.use = providerNames; mainGroup["exclude-filter"] = excludeFilter; }}
-  var groups = [mainGroup].concat(laminarGroups);
+  var groups = [mainGroup];
+  if (laminar3 && mousePoolName) groups.push({{ name: "⚡ 鼠流实验", type: "select", proxies: ["🚀 节点选择", mousePoolName] }});
   if (MODE === "relay") {{
     var frontGroup = {{ name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) }};
     var autoGroup = {{ name: "⚡ 自动", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames }};
@@ -330,7 +332,7 @@ var EXTRA = {extra_js};
   }}
   config["proxy-groups"].forEach(function (og) {{
     if (!og || !og.name) return;
-    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "⚡ 鼠流实验" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
     var kind = resolveTarget(og.name, 0, {{}});
     groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   }});
@@ -356,6 +358,19 @@ var EXTRA = {extra_js};
     }}
   }}
   config["proxy-groups"] = groups;
+  config.rules = (config.rules || []).filter(function (r) {{
+    var rs = String(r);
+    return rs.indexOf(",⚡ 鼠流实验") < 0 && rs.indexOf("·鼠流池") < 0 &&
+      !(rs.indexOf("AND,((NETWORK,UDP),(DST-PORT,443),(OR,") === 0 && rs.slice(-7) === ",REJECT");
+  }});
+  var head = [];
+  if (QUIC_MODE === "reject-media") head.push("AND,((NETWORK,UDP),(DST-PORT,443),(OR,((DOMAIN-SUFFIX,googlevideo.com),(DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,ytimg.com),(DOMAIN-SUFFIX,ggpht.com),(DOMAIN,youtubei.googleapis.com),(DOMAIN-SUFFIX,youtu.be)))),REJECT");
+  if (laminar3 && mousePoolName) {{
+    var mouseExact = ["github.com", "api.github.com", "news.ycombinator.com", "stackoverflow.com"];
+    for (var mi = 0; mi < mouseExact.length; mi++) head.push("AND,((NETWORK,TCP),(DOMAIN," + mouseExact[mi] + ")),⚡ 鼠流实验");
+  }}
+  config.rules = head.concat(config.rules);
+  if (!config.rules.some(function (r) {{ return String(r).indexOf("MATCH,") === 0; }})) config.rules.push("MATCH,🚀 节点选择");
   return config;
 }};
 """
@@ -363,22 +378,26 @@ var EXTRA = {extra_js};
 
 def render_mihomo_yaml(meta):
     lines = [f"# Soliton v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies",
-             "# Soliton Laminar 孤波层流：每出口 3 克隆 round-robin 轮换 + 18 宽槽位（client_mux 开时）",
+             "# Soliton Laminar v3.6.3 鼠象分层：默认safe纯SS/单池4槽；--laminar on 生成鼠流预热池+⚡鼠流实验开关组(默认跟随主组)",
              "proxies:"]
     udp_s = "true" if meta["udp"] else "false"
-    laminar = bool(meta["client_mux"])
-    for n in meta["nodes"]:
-      for clone_idx in (range(1, 4) if laminar else [0]):
-        cname = f"{n['name']} ·{clone_idx}" if laminar else n["name"]
+    laminar = bool(meta.get("laminar", False))  # laminar3 鼠流池实验,默认关
+    yaml_nodes = list(meta["nodes"])
+    if laminar and yaml_nodes:
+        mn = dict(yaml_nodes[0]); mn["name"] = mn["name"] + " ·鼠流池"; mn["_mouse"] = True
+        yaml_nodes.append(mn)
+    for n in yaml_nodes:
+      for clone_idx in [0]:
+        cname = n["name"]
         lines.append(f"  - name: {json.dumps(cname, ensure_ascii=False)}")
         lines.append("    type: ss")
         lines.append(f"    server: {json.dumps(meta['host'])}")
         lines.append(f"    port: {n['port']}")
         lines.append(f"    cipher: {n['method']}")
         lines.append(f"    password: {json.dumps(n['password'])}")
-        lines.append(f"    udp: {udp_s}")
-        if meta["client_mux"]:
-            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 6, min-streams: 1, padding: false, only-tcp: true }")
+        lines.append(f"    udp: {'false' if n.get('_mouse') else udp_s}")
+        if n.get("_mouse") or effective_mux(meta):
+            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }")
         else:
             lines.append("    smux: { enabled: false }  # 高丢包关 mux（--client-mux off），避免队头阻塞")
         if meta["mode"] == "relay":
@@ -462,20 +481,13 @@ def render_mihomo_yaml(meta):
             "    hidden: true",
             f"    proxies: [{names}]",
         ]
-    if laminar:
-        for n in meta["nodes"]:
-            clones = ", ".join(json.dumps(f"{n['name']} ·{k}", ensure_ascii=False) for k in range(1, 4))
-            groups += [
-                f"  - name: {json.dumps(n['name'], ensure_ascii=False)}",
-                "    type: load-balance",
-                "    strategy: round-robin",
-                f"    url: {json.dumps(probe_url(meta) if relay else 'https://www.gstatic.com/generate_204')}",
-                "    interval: 600",
-                "    timeout: 3000",
-                "    lazy: true",
-                "    hidden: true",
-                f"    proxies: [{clones}]",
-            ]
+    if laminar and meta["nodes"]:
+        mouse = json.dumps(meta["nodes"][0]["name"] + " ·鼠流池", ensure_ascii=False)
+        groups += [
+            '  - name: "⚡ 鼠流实验"',
+            "    type: select",
+            f'    proxies: ["🚀 节点选择", {mouse}]  # 默认跟随主组零撕裂,手动切池才实验',
+        ]
     lines += ["proxy-groups:"] + groups
     if meta["srs_routing"]:
         final = "🚀 节点选择"
@@ -505,9 +517,9 @@ def render_singbox_client(meta):
             "method": n["method"],
             "password": n["password"],
         }
-        if meta["client_mux"]:
+        if effective_mux(meta):
             ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                               "max_connections": 6, "min_streams": 1, "padding": False}
+                               "max_connections": 4, "min_streams": 1, "padding": False}
         if not meta["udp"]:
             ob["network"] = "tcp"
         if meta["mode"] == "relay":
