@@ -64,3 +64,6 @@ A/B交替实测(VM出口→VPS 64KB,15+15): initcwnd10中位399ms vs 32中位331
 5. 心跳收紧15-20s防NAT假活：消除静置后1-3s尖刺。
 玄学：rmem/wmem拉64MB+、initcwnd拉64/100、中转QUIC/魔改BBR、关timestamps/SACK、套TLS/WS、somaxconn/tw_recycle。
 Top3 A/B：A住宅同区粘性 B h2mux池化参数 C 内核+乐观DNS。全文 docs/agy-potential.txt（本地存档）
+
+## 核心审计整治（agy 2026-12-29，Chen：解决核心问题不改莫名其妙的）
+问题按严重度：1长连接队头阻塞越用越卡(TCP-over-TCP级联HoL+cwnd塌陷+bufferbloat+保温组锁死劣化连接+NAT钉死) 2半死假活(retries2默认15判死13分钟) 3机场单路径切换毁连接池(tolerance40晚高峰误切) 4initcwnd32晚高峰突发丢包 5住宅1.5s四跳 6冷启动 7DNS 8QUIC黑洞 9单点。v3.6.0落地P0五项：砍保温组、smux max-streams4有界、retries2=6+缓冲4MB、initcwnd16+前置止抖tolerance100、UDP443 REJECT。机制模拟：HoL波及100%->20%，假活判死805s->13s。全文 docs/agy-core-audit.txt

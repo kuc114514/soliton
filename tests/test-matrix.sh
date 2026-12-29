@@ -47,7 +47,7 @@ check "sing-box-client valid" python3 -m json.tool "$O/client/sing-box-client.js
 check "sub decodes to uris" bash -c "base64 -d '$O/client/sub-base64.txt' | diff - '$O/client/uris.txt'"
 check "probe fixed path" grep_q "probe_path=/generate_204" "$O/config.env"
 check "server mux padding false" grep_q '"padding": false' "$O/sing-box.json"
-check "client tolerance 40" grep_q "tolerance: 40" "$O/client/flclash-override.js"
+check "client tolerance 100 anti-flap" grep_q "tolerance: 100" "$O/client/flclash-override.js"
 check "credentials 600" bash -c "[ \"\$(stat -c %a '$O/credentials.txt')\" = 600 ]"
 check "nodes.json 600" bash -c "[ \"\$(stat -c %a '$O/nodes.json')\" = 600 ]"
 if command -v node >/dev/null 2>&1; then
@@ -275,7 +275,7 @@ assert ut and ut[0]["tag"] == "windrush-auto" and len(ut[0]["outbounds"]) == 3
 PY
 O="$TMP/r6"
 run_case "r6 single node direct" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 1
-check "single node: main group + keepwarm only, no auto url-test" bash -c "grep -q '🚀 节点选择' '$O/client/mihomo-proxies.yaml' && grep -q 'WindRush-KeepWarm' '$O/client/mihomo-proxies.yaml' && ! grep -q '⚡ 自动' '$O/client/mihomo-proxies.yaml'"
+check "single node: main group only, no keepwarm/auto" bash -c "grep -q '🚀 节点选择' '$O/client/mihomo-proxies.yaml' && ! grep -q 'WindRush-KeepWarm' '$O/client/mihomo-proxies.yaml' && ! grep -q '⚡ 自动' '$O/client/mihomo-proxies.yaml'"
 
 echo "== v1.2 windrush status/check =="
 P=$((21000 + $$ % 8000))
@@ -856,7 +856,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.5.0" bash -c "./server/windrush --version | grep -q '3.5.0'"
+check "windrush --version is 3.6.0" bash -c "./server/windrush --version | grep -q '3.6.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1196,7 +1196,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.5.0" bash -c "[ \"\$(cat VERSION)\" = 3.5.0 ]"
+check "VERSION is 3.6.0" bash -c "[ \"\$(cat VERSION)\" = 3.6.0 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1230,7 +1230,7 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
       {name:"国内直连",type:"select",proxies:["直连组"]},{name:"直连组",type:"select",proxies:["DIRECT"]},
       {name:"漏网之鱼",type:"select",proxies:["代理组","DIRECT"]},{name:"代理组",type:"select",proxies:["香港 01"]}],
     rules:["DOMAIN,ads.example,广告拦截","GEOIP,CN,国内直连,no-resolve","MATCH,漏网之鱼"]});
-  assert.deepStrictEqual(out.rules,["DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
+  assert.deepStrictEqual(out.rules,["AND,((NETWORK,UDP),(DST-PORT,443)),REJECT","DOMAIN,ads.example,REJECT","GEOIP,CN,DIRECT,no-resolve","MATCH,🚀 节点选择"]);
   assert.deepStrictEqual(out["proxy-groups"].find(g=>g.name==="⚡ 自动").proxies,["香港 01","日本 01","日本 02"]);
 }'
 fi
@@ -1263,28 +1263,13 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
 }'
 fi
 
-echo "== v3.5.0 keepwarm tunnel warming =="
-check "keepwarm in templates+gen" bash -c "grep -q WindRush-KeepWarm client/flclash-override.js && grep -q WindRush-KeepWarm client/clash-verge-override.js && grep -q WindRush-KeepWarm server/lib/gen_clients.py"
-pycheck "mihomo yaml keepwarm hidden group" <<'PYEOF'
-import sys
-sys.path.insert(0, "server/lib")
-import gen_clients as g
-for mode in ("direct", "relay"):
-    m = {"version": "3.5.0", "mode": mode, "host": "203.0.113.10",
-         "probe_port": 18080 if mode == "relay" else 0, "probe_path": "/generate_204",
-         "udp": True, "client_mux": True, "srs_routing": False,
-         "chain": {"enabled": False, "remotes": []}, "endpoints": [], "protocols": {},
-         "nodes": [{"name": "node0", "port": 9080, "password": "x",
-                    "method": "2022-blake3-aes-128-gcm"},
-                   {"name": "node1", "port": 9081, "password": "x",
-                    "method": "2022-blake3-aes-128-gcm"}]}
-    y = g.render_mihomo_yaml(g.normalize(m))
-    assert y.count('"WindRush-KeepWarm"') == 1, (mode, y)
-    assert "lazy: false" in y and "interval: 45" in y
-    assert 'proxies: ["node0"]' in y  # default: first node only
-PYEOF
+echo "== v3.6.0 core audit fixes (agy) =="
+check "no keepwarm group generated" bash -c "! grep -q 'WindRush-KeepWarm.*url-test' client/flclash-override.js"
+check "smux bounded max-streams" bash -c "grep -q 'max-streams' client/flclash-override.js && ! grep -q 'max-connections' client/flclash-override.js"
+check "kernel fast-fail" bash -c "grep -q 'tcp_retries2 = 6' server/lib/kernel.sh && grep -q 'initcwnd 16' server/lib/kernel.sh"
+check "quic reject rule" grep_q "DST-PORT,443" client/flclash-override.js
 if command -v node >/dev/null 2>&1; then
-  check "keepwarm node test" node -e '
+  check "core audit node test" node -e '
 const fs=require("fs"),assert=require("assert");
 for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   const src=fs.readFileSync(f,"utf8").replace("__VPS_IP__","203.0.113.10").replace("__PASSWORD_9080__","x");
@@ -1293,24 +1278,16 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   const base=()=>({proxies:[{name:"香港 01",type:"ss",server:"a",port:1},{name:"香港 02",type:"ss",server:"b",port:2}],
     "proxy-groups":[{name:"手动",type:"select",proxies:["香港 01"]}],rules:["MATCH,手动"]});
   let out=load(src)(base());
-  const kw=grp(out,"WindRush-KeepWarm");
-  assert.ok(kw && kw.type==="url-test" && kw.hidden===true && kw.lazy===false);
-  assert.strictEqual(kw.interval,45); assert.strictEqual(kw.timeout,5000); assert.strictEqual(kw.tolerance,150);
-  assert.strictEqual(kw.url,"http://www.gstatic.com/generate_204");
-  assert.deepStrictEqual(kw.proxies,["⚡ 风驰落地"]);
-  assert.strictEqual(out["proxy-groups"].filter(g=>!g.hidden).length,2);
-  assert.ok(!JSON.stringify(out.rules).includes("WindRush-KeepWarm"));
-  assert.ok(!grp(out,"🚀 节点选择").proxies.includes("WindRush-KeepWarm"));
-  // idempotent: run override on its own output
-  out=load(src)(out);
-  assert.strictEqual(out["proxy-groups"].filter(g=>g.name==="WindRush-KeepWarm").length,1);
-  // switch off -> no keepwarm group, back to v3.4.0 shape
-  out=load(src.replace("KEEPWARM_INTERVAL = 45","KEEPWARM_INTERVAL = 0"))(base());
   assert.strictEqual(grp(out,"WindRush-KeepWarm"),undefined);
-  // direct mode: keepwarm present, single visible group
-  out=load(src.replace("MODE = \"relay\"","MODE = \"direct\""))(base());
-  assert.ok(grp(out,"WindRush-KeepWarm"));
-  assert.strictEqual(out["proxy-groups"].filter(g=>!g.hidden).length,1);
+  const auto=grp(out,"⚡ 自动");
+  assert.strictEqual(auto.tolerance,100); assert.strictEqual(auto.interval,300); assert.strictEqual(auto.lazy,true);
+  assert.strictEqual(auto["max-failed-times"],2);
+  const node=out.proxies.find(p=>p.name==="⚡ 风驰落地");
+  assert.strictEqual(node.smux["max-streams"],4);
+  assert.ok(!("max-connections" in node.smux));
+  assert.strictEqual(out.rules[0],"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+  out=load(src)(out);
+  assert.strictEqual(out.rules.filter(r=>r.includes("DST-PORT,443")).length,1);
 }'
 fi
 

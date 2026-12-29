@@ -1,0 +1,900 @@
+以下为 **风驰 WindRush v2 演进总方案 + 第一期（v1.1.0）可执行落地包**，直接定案，按此执行。
+
+---
+
+## 1. 方案决策
+
+### 1.1 四层架构（+1 编排入口）
+
+保留 `sing-box` 作为唯一核心引擎（不引入 xray/hysteria 二进制大杂烩，避免臃肿），把现有耦合在 [server/install.sh](file:///home/hatch/workspace/latency-accel/server/install.sh) 里的 250 行逻辑拆成 4 个正交层：
+
+```text
+get.sh（极薄引导：无 git 时降级 curl+tarball；支持 root / 非 root）
+  └── server/install.sh（编排器 + 最少问题交互向导 + dry-run）
+        ├── L0 环境探测层  server/lib/detect.sh   -> 输出标准能力集 WR_*（支持 WR_MOCK_* 注入单测）
+        ├── L1 系统适配层  server/lib/pkg.sh      -> 包管理(apt/dnf/yum/apk/pacman) + sing-box 二进制直下
+        │                  server/lib/kernel.sh   -> 逐项探测 sysctl + 自动降级（无权限/老内核不报错）
+        │                  server/lib/service.sh  -> systemd / OpenRC / 非root用户态(systemd --user 或 ctl 守护)
+        ├── L2 协议与拓扑层 server/lib/singbox.sh -> 生成 sing-box.json + 标准节点清单 nodes.json
+        │                  server/probe204.py     -> 204 探针（IPv6 双栈绑定 + 随机路径防扫描）
+        └── L3 客户端生成层 server/lib/gen_clients.py -> 读取 nodes.json，一次渲染全部客户端格式 + 订阅 + 二维码
+```
+
+**两个关键拍板：**
+1. **彻底干掉 Bash `sed`/`awk` 拼客户端配置**：v1.0.0 在 [server/install.sh](file:///home/hatch/workspace/latency-accel/server/install.sh#L139-L162) 里用 `sed` 转义 base64 密码、`awk` 插数组，扩展到 10+ 客户端必炸。改为：安装器产出标准中间文件 `nodes.json`（权限 `600`），由零外部依赖的 `python3` 脚本 `gen_clients.py`（仅用 stdlib）统一渲染全部客户端；仅在机器连 `python3` 都没有时，Bash 兜底吐出标准 `ss://` 分享链接。
+2. **脚本形态：外部单命令，内部模块化**。不做 3000 行单文件（不可测、难维护），也不做成需要编译的 Go CLI（破坏轻量脚本心智）。用户依然一条命令 `curl ... | bash`，本地源码按模块拆清，支持单模块测试与 mock。
+
+---
+
+## 2. 适用范围扩展矩阵（支持方式、降级策略与诚实边界）
+
+### 2.1 客户端矩阵
+
+| 客户端 / 平台 | 导出文件 | 核心协议支持 | `h2mux` | `relay` 链式支持 | 降级策略与诚实说明 |
+|---|---|---|---|---|---|
+| **FlClash** | `flclash-override.js` | SS2022 / Hy2 / Reality | ✅ | ✅ `dialer-proxy` + 204 优选 | 一等公民，v1 原生兼容 |
+| **Clash Verge Rev** | `clash-verge-override.js` | SS2022 / Hy2 / Reality | ✅ | ✅ `dialer-proxy` + 204 优选 | 一等公民，v1 原生兼容 |
+| **Mihomo / Clash Meta / Stash / OpenWrt (OpenClash / Nikki)** | `mihomo-proxies.yaml` | SS2022 / Hy2 / Reality | ✅（Stash 旧版忽略） | ✅ `dialer-proxy` + `proxy-providers` | 提供独立 YAML 片段，可直接作为 `proxy-provider` 或合并进配置 |
+| **sing-box / Nekoray / NekoBox / SFA / SFI / Karing / OpenWrt HomeProxy** | `sing-box-client.json` | 全协议原生 | ✅ `multiplex` | ✅ `detour` + `urltest` | 原生完整支持，含 `detour` 占位符 |
+| **Surge 5+** | `surge.conf` | SS2022 / Hy2 / TUIC / Trojan | ❌ | ✅ `underlying-proxy` + 204 `url-test` | **明说**：Surge 不支持 `h2mux` 与 VLESS Reality；SS2022 下仍享受服务端内核调优 + 204 真实 RTT 优选 |
+| **Shadowrocket** | `uris.txt` + `shadowrocket.conf` | SS2022 / Hy2 / Reality / Trojan | ❌ | ⚠️ 需客户端手动设节点转发(`relay`) | 导出标准 SIP002 `ss://` 链接 + 规则片段；不支持 `h2mux` |
+| **Loon** | `loon.conf` | SS2022 / Hy2 / Reality / Trojan | ❌ | ⚠️ 策略组选节点（不支持 `h2mux`） | 导出 `[Proxy]` + `[Proxy Group]` 片段 |
+| **Quantumult X** | `qx.conf` | Trojan / SS-AEAD（**不支持 SS2022**） | ❌ | ❌ 无原生 `dialer-proxy` | **明说限制**：SS2022 模式下 `qx.conf` 明确标注不支持并提示切兼容协议（v2.0 Trojan/AEAD）；不强行生成不可用配置 |
+| **v2rayN / PassWall** | `uris.txt` / `sing-box-client.json` | SS2022 / Hy2 / Reality | ✅（选 sing-box 内核时） | ⚠️ 需选 sing-box 内核导入 JSON | `uris.txt` 可直接剪贴板导入；要吃 `h2mux` 需导入 `sing-box-client.json` |
+| **通用订阅链接** | `sub-base64.txt` | SIP002 / 标准 URI 集合 | 视客户端 | 仅节点列表 | Base64 编码标准 URI；v1.2 提供一次性随机 token 临时 HTTP 订阅端口 |
+| **终端二维码** | 终端 ANSI 输出 | 单节点标准 URI | — | — | 检测 `qrencode` 则直接打印 ANSI 二维码；无则用 Python 极简 ASCII 或跳过不报错 |
+
+### 2.2 VPS 系统 / 内核 / 权限矩阵
+
+| 维度 | 覆盖范围 | 支持方式 | 自动降级策略 |
+|---|---|---|---|
+| **发行版** | Debian 10+ / Ubuntu 20.04+ / CentOS 7-9 / RHEL / Rocky / Alma / Alpine / Arch | `pkg.sh` 自动识别 `apt`/`dnf`/`yum`/`apk`/`pacman` | 未知发行版跳过包管理，直接从 GitHub Release 下载 `sing-box` 静态/对应架构二进制（`amd64`/`arm64`/`armv7`） |
+| **虚拟化** | KVM / Xen / VMware / Bare-metal / **OpenVZ / LXC / Docker / Podman** | `detect.sh` 读 `systemd-detect-virt`、`/.dockerenv`、`/proc/user_beancounters` + 实测 `/proc/sys` 可写性 | OpenVZ / 非特权 LXC / 容器无 sysctl 写权限时，**自动跳过内核调优**，打印 `[WARN] 当前虚拟化($VIRT)无内核调优权限，已降级为仅应用层加速`，绝不中断安装 |
+| **内核版本与 BBR** | `<4.9` / `4.9–5.x` / `6.x+` / 裁剪内核（缺 `sch_fq`） | 检查 `tcp_available_congestion_control`，尝试 `modprobe tcp_bbr`；逐项校验 `/proc/sys/...` 文件存在后再写入 | 无 `bbr` -> 降级 `cubic`；无 `fq` -> 降级 `fq_codel`；缺少 `tcp_notsent_lowat`/`tcp_fastopen` -> 跳过该项，单键失败不拖垮整体 |
+| **Init 系统** | `systemd` / `OpenRC` (Alpine) / 无 init (容器/WSL) | `service.sh` 统一封装 `svc_install / svc_start / svc_stop / svc_status` | `systemd` -> `.service`；`OpenRC` -> `/etc/init.d/windrush`；无 init -> 生成 `windrush-ctl.sh`（PID 文件 + `nohup` 后台守护） |
+| **无 root 权限** | 普通用户 shell / 受限容器 | 检测 `id -u != 0` 自动切换 `WR_ROOTLESS=1` | 配置目录切到 `$HOME/.config/windrush`，二进制装到 `$HOME/.local/bin/sing-box`，跳过 sysctl，服务走 `systemd --user` 或 `windrush-ctl.sh` |
+
+### 2.3 协议矩阵与取舍
+
+| 协议 | 适用场景 | 优点 | 缺点 / 不适用 | 规划归属 |
+|---|---|---|---|---|
+| **SS2022 + h2mux** | 中转加速 / 链式出口 / 默认直连 | TCP 短连接首包最快、CPU/内存极低、与前置中转叠 buff 最强 | 直连强封锁地区可能被主动探测；非 Mihomo/sing-box 客户端无 h2mux | **v1.0/v1.1 默认主力** |
+| **VLESS + Reality** | 直连抗干扰 / 端口易封场景 | 免域名免证书、伪装 TLS 1.3 极难识别 | 不支持 h2mux 复用；Surge 不支持 | **v2.0 直连主力** |
+| **Hysteria2** | 跨海高丢包（>2%）弱网直连 | QUIC 暴力拥塞控制，弱网吞吐与延迟质变 | 依赖 UDP（运营商 UDP QoS/断流即残）；需证书 | **v2.0 弱网主力** |
+| **TUIC v5** | 弱网低延迟直连（比 Hy2 温和） | QUIC 0-RTT + BBR，较少触发运营商 UDP 限速 | 同样依赖 UDP；客户端覆盖面不如 Hy2 | **v2.0 可选** |
+| **Trojan** | 企业防火墙 443 穿透 / QX 等老客户端兜底 | 全客户端通吃，标准 TLS | 需要域名+证书，握手开销高于 SS2022+h2mux | **v2.0 兼容兜底** |
+| **WireGuard** | VPS 间内网组网 / 接 Cloudflare WARP 落地 | 内核态高性能、低延迟 | UDP 特征明显，**不建议直接过墙直连** | **v2.0 仅作出站/组网** |
+
+> **取舍原则**：WindRush 定位是「低延迟加速套件」，不做全协议面板。v1.1 先把 SS2022+h2mux + 全系统 + 全客户端做透；v2.0 引入多协议入站，支持同机 `SS2022 + Reality/Hy2` 共存互补。
+
+### 2.4 拓扑矩阵
+
+| 拓扑模式 | 适用场景 | 实现方式 | 归属 |
+|---|---|---|---|
+| `direct` | 直连单/多入口 VPS | 入站 -> `direct` 出站，不启探针 | v1.0（v1.1 解除 count=1 限制） |
+| `relay` | 机场/前置中转 -> 本机 VPS（+本机回环多出口） | 入口0直出，入口1..N 转发至本机 `ss`/`socks`/`http` 端口 + 204 探针 | v1.0 + v1.1 补 `socks`/`http` 回环 |
+| `kernel-only` | 已有节点仅叠加内核调优 | 仅执行 `kernel.sh`（无权限则明示退出） | v1.0（v1.1 自适应降级） |
+| `residential` | 住宅 IP / 家宽出口加速 | `relay` 模式 + `--target-proto socks\|http\|ss` 接本地住宅出口，吃 h2mux 复用 | **v1.1 立即支持** |
+| `chain` | 自建入口机 -> 远程落地机 | 出站支持 `--target-host <remote_ip>`（不再写死 `127.0.0.1`） | **v1.2** |
+| `multi-entry` / `multi-egress` | 多入口容灾负载 / 单入口分流多落地 | 声明式 `egresses.json` + 探针健康检查 + 客户端 `url-test`/`load-balance` 组 | **v1.2** |
+
+### 2.5 网络环境矩阵
+
+| 网络场景 | 检测方法 | 适配与降级策略 |
+|---|---|---|
+| **双栈 (IPv4+IPv6)** | `curl -4` 与 `curl -6` 均成功 | 监听 `::`；客户端默认写 IPv4，可选 `--prefer-ipv6` |
+| **IPv6-only** | `curl -4` 失败，`curl -6` 成功 | 客户端 URI / 探针 URL / JS 自动加方括号 `[2001:db8::1]`；`probe204.py` 绑定 `::`（双栈） |
+| **NAT VPS / 端口受限** | 本机网卡 IP != 公网 IP，或用户传 `--public-port` | 支持 `--public-host` + `--public-port` 与监听端口分离（例：内网监听 9080，NAT 映射外网 20080，客户端写 20080） |
+| **UDP 不通 / UDP QoS** | 向导标记或 `--no-udp` | 客户端 SS 配置写 `udp: false`；v2.0 下自动禁用 Hy2/TUIC，降级纯 TCP（SS2022+h2mux / Reality） |
+| **防火墙阻断** | 检测 `ufw`/`firewalld`/`nft`/`iptables` | 安装结束按检测到的防火墙输出**精确放行命令**，不默认粗暴放行或关闭防火墙 |
+
+### 2.6 自适应交互向导（最少问题原则）
+
+1. 启动即跑 `detect.sh`，打印一屏「环境体检单」（OS / 虚拟化 / 内核与 BBR / Init / 权限 / IPv4-IPv6 / NAT 提示）。
+2. 默认只问 **2~3 个问题**（回车全用智能默认值）：
+   - Q1：运行模式（默认 `relay`；非 root 且选 `kernel-only` 会直接拦截提示）
+   - Q2：起始端口（自动检测端口占用，冲突自动推荐下一个空闲端口）
+   - Q3：仅 `relay` 时问入口数量；`count > 1` 才追问回环协议（`ss/socks/http`）与凭据
+3. **不问「你用什么客户端」**——默认一次生成全套客户端配置到 `$WR_CONF_DIR/client/`，最后打印索引表 + 终端二维码，用户按自己的客户端直接拿走。
+
+---
+
+## 3. 版本路线分期
+
+| 版本 | 定位 | 核心范围 | 为什么按这个顺序 |
+|---|---|---|---|
+| **v1.1.0**（第一期，本次落地） | **全环境 + 全客户端底座** | 模块化重构(`lib/*`)；全 Linux 发行版 + LXC/OpenVZ/老内核/OpenRC/非 root 自适应降级；IPv6-only 与 NAT 端口映射修复；`gen_clients.py` 全客户端导出(FlClash/Clash Verge/Mihomo-Stash-OpenWrt YAML/sing-box-Nekoray/Surge/Shadowrocket-v2rayN URI/Loon/QX 标注/Base64 订阅/二维码)；204 探针随机路径 + IPv6 双栈；SOCKS5/HTTP 回环出站；`scripts/bench.sh`；多环境 dry-run 测试矩阵 | 最大痛点是「装不上」和「不用 FlClash 就没法用」。先打通 95% 环境与客户端覆盖，且 **100% 向后兼容 v1.0.0**，风险最低、见效最快 |
+| **v1.2.0**（第二期） | **多拓扑 + 运维可观测** | 远程链式出站（`--target-host` 指向远程落地机）；多落地异构配置；`windrush status` 一键体检（连接数/BBR/探针/RTT）；一次性随机 token 临时订阅 HTTP 服务（扫码直接导入手机客户端，5 分钟自动关闭）；多入口健康检查 | 建立在 v1.1 稳定的探测层与 `nodes.json` 客户端生成层之上，扩展进阶玩家拓扑与手机端导入体验 |
+| **v2.0.0**（第三期） | **多协议引擎（直连抗干扰 + 弱网）** | 协议抽象升级：`--protocol ss2022\|reality\|hy2\|tuic\|trojan\|auto`，支持同机多协议共存（如 SS2022 + Hy2）；Reality 密钥自动生成；ACME/自签证书自动化；`--no-udp` 自动降级；配置 schema v2 + `windrush migrate` 自动迁移 v1 配置 | 引入证书、UDP 端口跳跃、新配置 schema，属于大版本变更，必须等 v1.1/v1.2 的环境适配与客户端渲染体系成熟后再上 |
+
+---
+
+## 4. 第一期（v1.1.0）文件清单与可执行级代码设计
+
+### 4.1 文件清单
+
+| 文件 | 状态 | 职责 |
+|---|---|---|
+| `VERSION` | 修改 | `1.0.0` -> `1.1.0` |
+| `get.sh` | 重写 | 支持无 `git` 时 `curl+tarball` 下载；支持非 root 用户态引导（不再硬拦 `id -u != 0`） |
+| `server/lib/detect.sh` | **新增** | 环境探测层：OS/包管/虚拟化/内核/BBR/qdisc/Init/root/IPv4/IPv6/NAT/防火墙，支持 `WR_MOCK_*` |
+| `server/lib/pkg.sh` | **新增** | 跨发行版依赖安装 + `sing-box` 二进制直下（含 musl/非 root `~/.local/bin`） |
+| `server/lib/kernel.sh` | **新增** | 逐项探测 sysctl 写入 + BBR/fq 自动降级 + 无权限优雅跳过 |
+| `server/lib/service.sh` | **新增** | `systemd` / `OpenRC` / `user-space` (`systemd --user` 或 `windrush-ctl.sh`) 三合一管理 |
+| `server/lib/singbox.sh` | **新增** | 生成 `sing-box.json`（支持 `ss`/`socks`/`http` 回环出站）+ `credentials.txt` + `nodes.json` |
+| `server/lib/gen_clients.py` | **新增** | 零依赖 Python3 全客户端渲染引擎 + Base64 订阅 + IPv6 方括号安全处理 |
+| `server/probe204.py` | 修改 | 监听 `::` 双栈 + 支持随机路径 `--path /p/xxxx`（其他路径返回 404 防扫描） |
+| `server/install.sh` | 重构 | 编排以上模块；保留全部 v1 参数与 `WINDRUSH_*`/`ACCEL_*`；新增 `--target-proto`/`--target-user`/`--target-pass`/`--public-port`/`--probe-path`/`--no-udp`/`--clients` |
+| `server/upgrade.sh` | 修改 | 兼容 root/非 root、v1 `config.env` 平滑升级（保留原密码与探针路径） |
+| `server/uninstall.sh` | 修改 | 支持 systemd / OpenRC / 非 root 清理 + `--restore <backup_dir>` 一键回滚 |
+| `scripts/bench.sh` | **新增** | 对比直连 vs 代理的 TTFB / 总耗时测速脚本（5 次取中位数） |
+| `tests/test-matrix.sh` | **新增** | 多环境 mock + dry-run 自动化验收脚本 |
+
+---
+
+### 4.2 核心模块可执行代码设计
+
+#### A. `get.sh`（无 git 降级 + 非 root 支持）
+
+```bash
+#!/usr/bin/env bash
+# 风驰 WindRush 一键接入:
+#   root:     curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
+#   non-root: curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
+set -euo pipefail
+
+REPO="${WINDRUSH_REPO:-https://github.com/kuc114514/windrush.git}"
+TARBALL="${WINDRUSH_TARBALL:-https://github.com/kuc114514/windrush/archive/refs/heads/main.tar.gz}"
+if [ "$(id -u)" = "0" ]; then
+  DIR="${WINDRUSH_SRC:-/opt/windrush-src}"
+else
+  DIR="${WINDRUSH_SRC:-$HOME/.local/share/windrush-src}"
+  echo "[INFO] 检测到非 root 用户，将使用用户态目录: $DIR（自动跳过内核调优）"
+fi
+
+if [ -d "$DIR/.git" ]; then
+  git -C "$DIR" pull --ff-only || true
+elif [ -f "$DIR/server/install.sh" ]; then
+  echo "[INFO] 使用本地源码: $DIR"
+else
+  mkdir -p "$(dirname "$DIR")"
+  if command -v git >/dev/null 2>&1; then
+    git clone --depth 1 "$REPO" "$DIR"
+  else
+    echo "[INFO] 未检测到 git，使用 tarball 下载..."
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "$TARBALL" | tar -xz -C "$tmp"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO- "$TARBALL" | tar -xz -C "$tmp"
+    else
+      echo "[ERR] 缺少 git/curl/wget，无法下载源码"; exit 1
+    fi
+    mv "$tmp"/windrush-* "$DIR"
+  fi
+fi
+
+if [ -r /dev/tty ]; then
+  exec bash "$DIR/server/install.sh" --interactive "$@" < /dev/tty
+else
+  exec bash "$DIR/server/install.sh" "$@"
+fi
+```
+
+#### B. `server/lib/detect.sh`（环境探测层 + Mock 注入接口）
+
+```bash
+#!/usr/bin/env bash
+# WindRush L0: 环境探测层。所有变量均可通过 WR_MOCK_* 覆盖，用于多环境 dry-run 测试。
+
+wr_detect_env() {
+  # 1. 权限与目录
+  WR_IS_ROOT="${WR_MOCK_IS_ROOT:-$([ "$(id -u)" = "0" ] && echo 1 || echo 0)}"
+  if [ "$WR_IS_ROOT" = "1" ]; then
+    WR_CONF_DIR="${WINDRUSH_CONF_DIR:-/etc/windrush}"
+    WR_BIN_DIR="${WINDRUSH_BIN_DIR:-/usr/local/bin}"
+  else
+    WR_CONF_DIR="${WINDRUSH_CONF_DIR:-$HOME/.config/windrush}"
+    WR_BIN_DIR="${WINDRUSH_BIN_DIR:-$HOME/.local/bin}"
+  fi
+
+  # 2. OS & 包管理器
+  WR_OS_ID="unknown"
+  if [ -n "${WR_MOCK_OS_ID:-}" ]; then
+    WR_OS_ID="$WR_MOCK_OS_ID"
+  elif [ -f /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    WR_OS_ID="${ID:-unknown}"
+  fi
+
+  WR_PKG="${WR_MOCK_PKG:-none}"
+  if [ "$WR_PKG" = "none" ]; then
+    for _pm in apt-get dnf yum apk pacman; do
+      if command -v "$_pm" >/dev/null 2>&1; then WR_PKG="$_pm"; break; fi
+    done
+  fi
+
+  # 3. 架构
+  case "${WR_MOCK_ARCH:-$(uname -m)}" in
+    x86_64|amd64) WR_ARCH="amd64" ;;
+    aarch64|arm64) WR_ARCH="arm64" ;;
+    armv7l|armv7) WR_ARCH="armv7" ;;
+    *) WR_ARCH="unknown" ;;
+  esac
+
+  # 4. 虚拟化
+  WR_VIRT="${WR_MOCK_VIRT:-}"
+  if [ -z "$WR_VIRT" ]; then
+    if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+      WR_VIRT="container"
+    elif [ -f /proc/user_beancounters ]; then
+      WR_VIRT="openvz"
+    elif command -v systemd-detect-virt >/dev/null 2>&1; then
+      WR_VIRT="$(systemd-detect-virt 2>/dev/null || echo none)"
+    else
+      WR_VIRT="none"
+    fi
+  fi
+
+  # 5. 内核版本与 sysctl 权限
+  WR_KERNEL="${WR_MOCK_KERNEL:-$(uname -r)}"
+  WR_K_MAJOR="${WR_KERNEL%%.*}"
+  _rest="${WR_KERNEL#*.}"; WR_K_MINOR="${_rest%%[^0-9]*}"
+  WR_K_NUM=$(( ${WR_K_MAJOR:-0} * 100 + ${WR_K_MINOR:-0} ))
+
+  if [ -n "${WR_MOCK_CAN_SYSCTL:-}" ]; then
+    WR_CAN_SYSCTL="$WR_MOCK_CAN_SYSCTL"
+  elif [ "$WR_IS_ROOT" != "1" ] || [ "$WR_VIRT" = "openvz" ] || [ "$WR_VIRT" = "container" ]; then
+    WR_CAN_SYSCTL=0
+  elif [ -w /proc/sys/net/ipv4/tcp_congestion_control ]; then
+    WR_CAN_SYSCTL=1
+  else
+    WR_CAN_SYSCTL=0
+  fi
+
+  # 6. BBR / qdisc 可用性
+  if [ -n "${WR_MOCK_HAS_BBR:-}" ]; then
+    WR_HAS_BBR="$WR_MOCK_HAS_BBR"
+  else
+    WR_HAS_BBR=0
+    if [ "$WR_CAN_SYSCTL" = "1" ] && [ "$WR_K_NUM" -ge 409 ]; then
+      _avail="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+      case " $_avail " in *" bbr "*) WR_HAS_BBR=1 ;; esac
+      if [ "$WR_HAS_BBR" = "0" ] && command -v modprobe >/dev/null 2>&1; then
+        modprobe tcp_bbr 2>/dev/null || true
+        _avail="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+        case " $_avail " in *" bbr "*) WR_HAS_BBR=1 ;; esac
+      fi
+    fi
+  fi
+
+  WR_QDISC="${WR_MOCK_QDISC:-fq}"
+  if [ -z "${WR_MOCK_QDISC:-}" ] && [ "$WR_CAN_SYSCTL" = "1" ]; then
+    if ! modprobe -n sch_fq >/dev/null 2>&1 && ! grep -qw sch_fq /proc/modules 2>/dev/null; then
+      WR_QDISC="fq_codel"
+    fi
+  fi
+
+  # 7. Init 系统
+  WR_INIT="${WR_MOCK_INIT:-}"
+  if [ -z "$WR_INIT" ]; then
+    if [ "$WR_IS_ROOT" = "1" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+      WR_INIT="systemd"
+    elif [ "$WR_IS_ROOT" = "1" ] && command -v rc-service >/dev/null 2>&1; then
+      WR_INIT="openrc"
+    elif [ "$WR_IS_ROOT" = "0" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+      WR_INIT="systemd-user"
+    else
+      WR_INIT="ctl"
+    fi
+  fi
+
+  # 8. 防火墙工具
+  WR_FW="${WR_MOCK_FW:-none}"
+  if [ "$WR_FW" = "none" ]; then
+    if command -v ufw >/dev/null 2>&1; then WR_FW="ufw"
+    elif command -v firewall-cmd >/dev/null 2>&1; then WR_FW="firewalld"
+    elif command -v nft >/dev/null 2>&1; then WR_FW="nft"
+    elif command -v iptables >/dev/null 2>&1; then WR_FW="iptables"
+    fi
+  fi
+
+  # 9. 网络栈探测（dry-run 下跳过外网请求，除非 mock）
+  WR_IPV4="${WR_MOCK_IPV4:-}"
+  WR_IPV6="${WR_MOCK_IPV6:-}"
+  if [ "${DRY_RUN:-0}" != "1" ]; then
+    [ -z "$WR_IPV4" ] && WR_IPV4="$(curl -fsS4 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+    [ -z "$WR_IPV6" ] && WR_IPV6="$(curl -fsS6 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+  fi
+  if [ -n "$WR_IPV4" ] && [ -n "$WR_IPV6" ]; then WR_NET_STACK="dual"
+  elif [ -n "$WR_IPV6" ]; then WR_NET_STACK="ipv6-only"
+  elif [ -n "$WR_IPV4" ]; then WR_NET_STACK="ipv4-only"
+  else WR_NET_STACK="unknown"
+  fi
+
+  # NAT 粗检：公网 IPv4 不在本机网卡地址中则疑似 NAT
+  WR_IS_NAT="${WR_MOCK_IS_NAT:-0}"
+  if [ -z "${WR_MOCK_IS_NAT:-}" ] && [ -n "$WR_IPV4" ] && command -v ip >/dev/null 2>&1; then
+    ip -4 addr show 2>/dev/null | grep -qF "$WR_IPV4" || WR_IS_NAT=1
+  fi
+}
+
+wr_print_env_summary() {
+  echo "── 环境体检 ────────────────────────────────"
+  echo "  OS / Arch : $WR_OS_ID ($WR_PKG) / $WR_ARCH"
+  echo "  Virt/Init : $WR_VIRT / $WR_INIT (root=$WR_IS_ROOT)"
+  echo "  Kernel    : $WR_KERNEL | sysctl=$WR_CAN_SYSCTL | BBR=$WR_HAS_BBR | qdisc=$WR_QDISC"
+  echo "  Network   : $WR_NET_STACK (v4=${WR_IPV4:-none} v6=${WR_IPV6:-none} nat=$WR_IS_NAT) | fw=$WR_FW"
+  echo "  Conf/Bin  : $WR_CONF_DIR | $WR_BIN_DIR"
+  echo "────────────────────────────────────────────"
+}
+```
+
+#### C. `server/lib/kernel.sh`（自适应 sysctl，逐键降级）
+
+```bash
+#!/usr/bin/env bash
+# WindRush L1: 内核调优与自适应降级
+
+wr_write_sysctl() {
+  local out="$1"
+  local cc="cubic"
+  [ "$WR_HAS_BBR" = "1" ] && cc="bbr"
+
+  {
+    echo "# Generated by WindRush (kernel=$WR_KERNEL virt=$WR_VIRT)"
+    echo "net.core.default_qdisc = $WR_QDISC"
+    echo "net.ipv4.tcp_congestion_control = $cc"
+    echo "net.ipv4.tcp_slow_start_after_idle = 0"
+    [ "$WR_K_NUM" -ge 312 ] && echo "net.ipv4.tcp_notsent_lowat = 16384"
+    [ "$WR_K_NUM" -ge 307 ] && echo "net.ipv4.tcp_fastopen = 3"
+    echo "net.ipv4.tcp_mtu_probing = 1"
+    echo "net.core.rmem_max = 16777216"
+    echo "net.core.wmem_max = 16777216"
+    echo "net.ipv4.tcp_rmem = 4096 87380 16777216"
+    echo "net.ipv4.tcp_wmem = 4096 65536 16777216"
+  } > "$out"
+}
+
+wr_apply_sysctl() {
+  if [ "$WR_CAN_SYSCTL" != "1" ]; then
+    echo "[SKIP] 当前环境无内核调优权限 (root=$WR_IS_ROOT virt=$WR_VIRT)，已降级为仅应用层加速"
+    return 0
+  fi
+  mkdir -p /etc/sysctl.d
+  wr_write_sysctl /etc/sysctl.d/99-windrush.conf
+  # 逐行尝试应用，防止单个参数在裁剪内核上失败导致整体中断
+  local failed=0
+  while IFS='=' read -r k v; do
+    k="$(printf '%s' "$k" | xargs)"; v="$(printf '%s' "$v" | xargs)"
+    [ -z "$k" ] || [ "${k#\#}" != "$k" ] && continue
+    sysctl -w "${k}=${v}" >/dev/null 2>&1 || { echo "[WARN] sysctl 跳过不支持项: $k"; failed=$((failed + 1)); }
+  done < /etc/sysctl.d/99-windrush.conf
+  echo "[OK] 内核调优已生效: cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) (跳过 $failed 项)"
+}
+```
+
+#### D. `server/lib/pkg.sh`（跨发行版 + 无 root 二进制直下）
+
+```bash
+#!/usr/bin/env bash
+# WindRush L1: sing-box 与基础依赖安装（支持 apt/dnf/yum/apk/pacman 与非 root 直下）
+
+wr_ensure_singbox() {
+  if command -v sing-box >/dev/null 2>&1; then
+    WR_SINGBOX_BIN="$(command -v sing-box)"
+    return 0
+  fi
+  if [ -x "$WR_BIN_DIR/sing-box" ]; then
+    WR_SINGBOX_BIN="$WR_BIN_DIR/sing-box"
+    return 0
+  fi
+
+  # root 且 Debian/Ubuntu/RHEL 系可尝试官方脚本，Alpine/Arch/非 root 统一走 GitHub Release 静态包
+  mkdir -p "$WR_BIN_DIR"
+  local ver="${WINDRUSH_SINGBOX_VER:-}"
+  if [ -z "$ver" ]; then
+    ver="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+      | sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' | head -n1)"
+  fi
+  [ -n "$ver" ] || { echo "[ERR] 无法获取 sing-box 最新版本号"; exit 1; }
+  [ "$WR_ARCH" != "unknown" ] || { echo "[ERR] 不支持的 CPU 架构: $(uname -m)"; exit 1; }
+
+  local libc=""
+  [ "$WR_OS_ID" = "alpine" ] && libc="-musl"
+  local url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${WR_ARCH}${libc}.tar.gz"
+  local tmp; tmp="$(mktemp -d)"
+  echo "[INFO] 下载 sing-box v${ver} (${WR_ARCH}${libc})..."
+  curl -fsSL "$url" | tar -xz -C "$tmp"
+  install -m 755 "$tmp"/sing-box-*/sing-box "$WR_BIN_DIR/sing-box"
+  rm -rf "$tmp"
+  WR_SINGBOX_BIN="$WR_BIN_DIR/sing-box"
+}
+```
+
+#### E. `server/lib/service.sh`（systemd / OpenRC / systemd-user / ctl 守护）
+
+```bash
+#!/usr/bin/env bash
+# WindRush L1: 多 Init 服务托管抽象
+
+wr_install_services() {
+  local sb_bin="$1" cfg="$2" probe_port="$3" probe_path="$4"
+  local py_bin; py_bin="$(command -v python3 || true)"
+
+  case "$WR_INIT" in
+    systemd)
+      cat > /etc/systemd/system/windrush.service <<EOF
+[Unit]
+Description=WindRush sing-box SS2022/h2mux
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=${sb_bin} run -c ${cfg}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now windrush
+      if [ "$probe_port" != "0" ] && [ -n "$py_bin" ]; then
+        cat > /etc/systemd/system/windrush-probe.service <<EOF
+[Unit]
+Description=WindRush 204 probe
+After=network.target
+[Service]
+ExecStart=${py_bin} ${WR_CONF_DIR}/probe204.py --port ${probe_port} --path ${probe_path}
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable --now windrush-probe
+      fi
+      ;;
+
+    openrc)
+      cat > /etc/init.d/windrush <<EOF
+#!/sbin/openrc-run
+name="windrush"
+command="${sb_bin}"
+command_args="run -c ${cfg}"
+command_background=true
+pidfile="/run/windrush.pid"
+depend() { need net; }
+EOF
+      chmod +x /etc/init.d/windrush
+      rc-update add windrush default >/dev/null 2>&1 || true
+      rc-service windrush restart
+      if [ "$probe_port" != "0" ] && [ -n "$py_bin" ]; then
+        cat > /etc/init.d/windrush-probe <<EOF
+#!/sbin/openrc-run
+name="windrush-probe"
+command="${py_bin}"
+command_args="${WR_CONF_DIR}/probe204.py --port ${probe_port} --path ${probe_path}"
+command_background=true
+pidfile="/run/windrush-probe.pid"
+depend() { need net; }
+EOF
+        chmod +x /etc/init.d/windrush-probe
+        rc-update add windrush-probe default >/dev/null 2>&1 || true
+        rc-service windrush-probe restart
+      fi
+      ;;
+
+    systemd-user)
+      mkdir -p "$HOME/.config/systemd/user"
+      cat > "$HOME/.config/systemd/user/windrush.service" <<EOF
+[Unit]
+Description=WindRush sing-box (user)
+After=network.target
+[Service]
+ExecStart=${sb_bin} run -c ${cfg}
+Restart=on-failure
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now windrush
+      if [ "$probe_port" != "0" ] && [ -n "$py_bin" ]; then
+        cat > "$HOME/.config/systemd/user/windrush-probe.service" <<EOF
+[Unit]
+Description=WindRush 204 probe (user)
+[Service]
+ExecStart=${py_bin} ${WR_CONF_DIR}/probe204.py --port ${probe_port} --path ${probe_path}
+Restart=on-failure
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload
+        systemctl --user enable --now windrush-probe
+      fi
+      ;;
+
+    ctl)
+      cat > "${WR_CONF_DIR}/windrush-ctl.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-status}" in
+  start)
+    nohup "${sb_bin}" run -c "${cfg}" >"${WR_CONF_DIR}/sing-box.log" 2>&1 &
+    echo \$! > "${WR_CONF_DIR}/windrush.pid"
+    if [ "${probe_port}" != "0" ] && [ -n "${py_bin}" ]; then
+      nohup "${py_bin}" "${WR_CONF_DIR}/probe204.py" --port "${probe_port}" --path "${probe_path}" >"${WR_CONF_DIR}/probe.log" 2>&1 &
+      echo \$! > "${WR_CONF_DIR}/probe.pid"
+    fi
+    ;;
+  stop)
+    for f in windrush.pid probe.pid; do
+      [ -f "${WR_CONF_DIR}/\$f" ] && kill "\$(cat "${WR_CONF_DIR}/\$f")" 2>/dev/null || true
+      rm -f "${WR_CONF_DIR}/\$f"
+    done
+    ;;
+  restart) "\$0" stop; sleep 1; "\$0" start ;;
+  status)
+    [ -f "${WR_CONF_DIR}/windrush.pid" ] && kill -0 "\$(cat "${WR_CONF_DIR}/windrush.pid")" 2>/dev/null && echo "running" || echo "stopped"
+    ;;
+esac
+EOF
+      chmod +x "${WR_CONF_DIR}/windrush-ctl.sh"
+      "${WR_CONF_DIR}/windrush-ctl.sh" restart
+      ;;
+  esac
+}
+```
+
+#### F. `server/probe204.py`（双栈 `::` + 随机路径防扫描）
+
+```python
+#!/usr/bin/env python3
+"""WindRush 204 probe: dual-stack IPv4/IPv6 + configurable path to resist active probing."""
+import argparse
+import os
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class DualStackServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def make_handler(valid_path: str):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            req_path = self.path.split("?", 1)[0]
+            if req_path == valid_path:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("legacy_port", nargs="?", type=int, help="v1 positional port compat")
+    p.add_argument("--port", type=int, default=int(os.environ.get("WINDRUSH_PROBE_PORT", "18080")))
+    p.add_argument("--path", default=os.environ.get("WINDRUSH_PROBE_PATH", "/generate_204"))
+    args = p.parse_args()
+    port = args.legacy_port or args.port
+    path = args.path if args.path.startswith("/") else "/" + args.path
+    try:
+        srv = DualStackServer(("::", port), make_handler(path))
+    except OSError:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(path))
+    srv.serve_forever()
+```
+
+#### G. `server/lib/gen_clients.py`（统一客户端生成引擎）
+
+输入标准 `nodes.json`：
+```json
+{
+  "version": "1.1.0",
+  "mode": "relay",
+  "host": "2001:db8::1",
+  "probe_port": 18080,
+  "probe_path": "/p/a1b2c3d4",
+  "udp": true,
+  "nodes": [
+    { "name": "⚡ 风驰落地", "port": 9080, "method": "2022-blake3-aes-128-gcm", "password": "..." },
+    { "name": "⚡ 风驰出口2", "port": 9081, "method": "2022-blake3-aes-128-gcm", "password": "..." }
+  ]
+}
+```
+
+核心渲染逻辑（直接可运行，零外部依赖）：
+```python
+#!/usr/bin/env python3
+"""WindRush L3: render all client configs from canonical nodes.json."""
+import base64
+import json
+import os
+import sys
+import urllib.parse
+
+
+def fmt_host_url(host: str) -> str:
+    return f"[{host}]" if (":" in host and not host.startswith("[")) else host
+
+
+def ss_uri(host: str, node: dict) -> str:
+    userinfo = base64.urlsafe_b64encode(
+        f"{node['method']}:{node['password']}".encode()
+    ).decode().rstrip("=")
+    tag = urllib.parse.quote(node["name"], safe="")
+    return f"ss://{userinfo}@{fmt_host_url(host)}:{node['port']}#{tag}"
+
+
+def render_clash_js(meta: dict, is_verge: bool) -> str:
+    probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+    nodes_js = ",\n".join(
+        f'  {{ name: {json.dumps(n["name"], ensure_ascii=False)}, port: {n["port"]}, password: {json.dumps(n["password"])} }}'
+        for n in meta["nodes"]
+    )
+    sig = "function main(config, profileName) {" if is_verge else "const main = (config) => {"
+    udp_js = "true" if meta["udp"] else "false"
+    return f"""// ===== 风驰 WindRush v{meta['version']} 配置区 =====
+var MODE = {json.dumps(meta['mode'])};
+var VPS = {json.dumps(meta['host'])};
+var PROBE_URL = {json.dumps(probe_url)};
+var UDP = {udp_js};
+var NODES = [
+{nodes_js}
+];
+// =================================================
+
+{sig}
+  var names = NODES.map(function (n) {{ return n.name; }});
+  config["unified-delay"] = true;
+  config["tcp-concurrent"] = true;
+  config["keep-alive-interval"] = 15;
+  config["keep-alive-idle"] = 60;
+  config.proxies = config.proxies || [];
+  config["proxy-groups"] = config["proxy-groups"] || [];
+  var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
+  var nodes = NODES.map(function (n) {{
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, tfo: true, smux: {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 4, padding: false, "only-tcp": true }} }};
+    if (MODE === "relay") p["dialer-proxy"] = "✈️ 前置中转";
+    return p;
+  }});
+  config.proxies = nodes.concat(original);
+  if (MODE === "relay") {{
+    var transitNames = original.map(function (p) {{ return p.name; }});
+    var groups = [
+      {{ name: "⚡ 前置自动优选(到VPS)", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 25, proxies: transitNames }},
+      {{ name: "✈️ 前置中转", type: "select", proxies: ["⚡ 前置自动优选(到VPS)"].concat(transitNames) }}
+    ];
+    config["proxy-groups"] = config["proxy-groups"].filter(function (g) {{
+      return g.name !== "✈️ 前置中转" && g.name !== "⚡ 前置自动优选(到VPS)";
+    }}).concat(groups);
+  }}
+  if (config["proxy-groups"].length > 0) {{
+    var first = config["proxy-groups"][0];
+    first.proxies = names.concat(first.proxies || []);
+  }}
+  return config;
+}};
+"""
+
+
+def render_mihomo_yaml(meta: dict) -> str:
+    lines = [f"# WindRush v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies", "proxies:"]
+    udp_s = "true" if meta["udp"] else "false"
+    for n in meta["nodes"]:
+        lines.append(f"  - name: {json.dumps(n['name'], ensure_ascii=False)}")
+        lines.append("    type: ss")
+        lines.append(f"    server: {json.dumps(meta['host'])}")
+        lines.append(f"    port: {n['port']}")
+        lines.append(f"    cipher: {n['method']}")
+        lines.append(f"    password: {json.dumps(n['password'])}")
+        lines.append(f"    udp: {udp_s}")
+        lines.append("    tfo: true")
+        lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: false, only-tcp: true }")
+        if meta["mode"] == "relay":
+            lines.append('    dialer-proxy: "✈️ 前置中转"')
+    return "\n".join(lines) + "\n"
+
+
+def render_singbox_client(meta: dict) -> str:
+    outbounds = []
+    for n in meta["nodes"]:
+        ob = {
+            "type": "shadowsocks",
+            "tag": n["name"],
+            "server": meta["host"],
+            "server_port": n["port"],
+            "method": n["method"],
+            "password": n["password"],
+            "multiplex": {"enabled": True, "protocol": "h2mux", "max_connections": 4, "min_streams": 4, "padding": False},
+        }
+        if not meta["udp"]:
+            ob["network"] = "tcp"
+        if meta["mode"] == "relay":
+            ob["detour"] = "transit-select"
+        outbounds.append(ob)
+    doc = {
+        "_comment": f"WindRush v{meta['version']} sing-box/Nekoray/HomeProxy outbounds (relay mode: define detour tag 'transit-select')",
+        "outbounds": outbounds,
+    }
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def render_surge(meta: dict) -> str:
+    probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
+    udp_s = "true" if meta["udp"] else "false"
+    lines = [
+        f"# WindRush v{meta['version']} Surge 5+ 片段（注：Surge 不支持 h2mux，仍享受内核调优与 204 真实 RTT 优选）",
+        "[Proxy]",
+    ]
+    for n in meta["nodes"]:
+        extra = ", underlying-proxy=✈️ 前置中转" if meta["mode"] == "relay" else ""
+        lines.append(
+            f"{n['name']} = ss, {meta['host']}, {n['port']}, encrypt-method={n['method']}, password={n['password']}, udp-relay={udp_s}, tfo=true{extra}"
+        )
+    if meta["mode"] == "relay":
+        lines += [
+            "",
+            "[Proxy Group]",
+            f"⚡ 前置自动优选(到VPS) = url-test, policy-path=YOUR_TRANSIT_SUB_URL, url={probe_url}, interval=180, tolerance=25",
+            "✈️ 前置中转 = select, ⚡ 前置自动优选(到VPS)",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def render_loon(meta: dict) -> str:
+    udp_s = "true" if meta["udp"] else "false"
+    lines = [f"# WindRush v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）", "[Proxy]"]
+    for n in meta["nodes"]:
+        lines.append(
+            f"{n['name']} = Shadowsocks, {meta['host']}, {n['port']}, {n['method']}, \"{n['password']}\", udp={udp_s}, fast-open=true"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_qx(meta: dict) -> str:
+    return (
+        f"# WindRush v{meta['version']} Quantumult X 说明\n"
+        "# [注意] Quantumult X 当前不支持 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 与 h2mux。\n"
+        "# 如需在 QX 上使用，请等待 v2.0.0 的 Trojan / SS-AEAD 兼容入口，或在 iOS 上改用 Shadowrocket / Surge / Stash / Sing-box。\n"
+    )
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: gen_clients.py <nodes.json> <out_dir>")
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    out_dir = sys.argv[2]
+    os.makedirs(out_dir, exist_ok=True)
+
+    uris = [ss_uri(meta["host"], n) for n in meta["nodes"]]
+    sub_b64 = base64.b64encode(("\n".join(uris) + "\n").encode()).decode()
+
+    outputs = {
+        "flclash-override.js": render_clash_js(meta, is_verge=False),
+        "clash-verge-override.js": render_clash_js(meta, is_verge=True),
+        "mihomo-proxies.yaml": render_mihomo_yaml(meta),
+        "sing-box-client.json": render_singbox_client(meta),
+        "surge.conf": render_surge(meta),
+        "loon.conf": render_loon(meta),
+        "qx.conf": render_qx(meta),
+        "uris.txt": "\n".join(uris) + "\n",
+        "sub-base64.txt": sub_b64 + "\n",
+    }
+    for fname, content in outputs.items():
+        path = os.path.join(out_dir, fname)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(path, 0o600)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+#### H. `server/lib/singbox.sh` 要点（回环多协议 + 向后兼容）
+
+- 支持 `--target-proto ss|socks|http`（默认 `ss`，完全兼容 v1）：
+  - `ss`：`{ "type": "shadowsocks", "server": "127.0.0.1", "server_port": ..., "method": ..., "password": ... }`
+  - `socks`：`{ "type": "socks", "server": "127.0.0.1", "server_port": ..., "version": "5", "username": ..., "password": ... }`
+  - `http`：`{ "type": "http", "server": "127.0.0.1", "server_port": ..., "username": ..., "password": ... }`
+- `credentials.txt` 格式保持 `port=9080 password=xxx` 不变（保证 v1 升级 `--keep-credentials` 无缝读取）。
+- `config.env` 兼容 v1 字段并增量追加 `target_proto`、`probe_path`、`public_port`、`no_udp`。
+- **v1 平滑升级细节**：若旧版 `/etc/windrush/config.env` 存在但无 `probe_path`，升级时默认沿用 `/generate_204`（不破坏已有客户端覆写脚本里的探针 URL）；全新安装才生成随机路径 `/p/<8位hex>`。
+
+#### I. `scripts/bench.sh`（TTFB 对比测速）
+
+```bash
+#!/usr/bin/env bash
+# WindRush TTFB benchmark: direct vs proxy (median of N runs)
+set -euo pipefail
+URL="${1:-https://www.google.com/generate_204}"
+PROXY="${2:-}"   # e.g. socks5h://127.0.0.1:7890 or http://127.0.0.1:7890
+N="${3:-5}"
+
+run_one() {
+  local label="$1" proxy_arg="$2" times=() i t
+  for i in $(seq 1 "$N"); do
+    if [ -n "$proxy_arg" ]; then
+      t="$(curl -o /dev/null -sS -w '%{time_starttransfer}' --max-time 10 -x "$proxy_arg" "$URL" || echo 9.999)"
+    else
+      t="$(curl -o /dev/null -sS -w '%{time_starttransfer}' --max-time 10 "$URL" || echo 9.999)"
+    fi
+    times+=("$t")
+  done
+  local med; med="$(printf '%s\n' "${times[@]}" | sort -n | sed -n "$(( (N + 1) / 2 ))p")"
+  echo "$label -> TTFB median=${med}s (samples: ${times[*]})"
+}
+
+run_one "Direct" ""
+[ -n "$PROXY" ] && run_one "Proxy($PROXY)" "$PROXY"
+```
+
+---
+
+## 5. 验收标准（逐条打勾）
+
+### 5.1 多环境 Mock + Dry-run 模拟测试矩阵（`tests/test-matrix.sh` 自动化跑通）
+
+- [ ] **用例 1：Debian 12 KVM root（标准环境）** — `WR_MOCK_OS_ID=debian WR_MOCK_VIRT=kvm WR_MOCK_KERNEL=6.1.0 WR_MOCK_IS_ROOT=1 WR_MOCK_CAN_SYSCTL=1 WR_MOCK_HAS_BBR=1 WR_MOCK_INIT=systemd WR_MOCK_IPV4=203.0.113.10` -> 生成 `bbr`+`fq` sysctl、全套 9 个客户端文件、`sing-box.json` 合法。
+- [ ] **用例 2：OpenVZ / 非特权 LXC（无 sysctl 权限）** — `WR_MOCK_VIRT=openvz WR_MOCK_CAN_SYSCTL=0` -> 不报错退出，明确提示跳过内核调优，应用层配置正常生成。
+- [ ] **用例 3：老内核 `<4.9`（无 BBR）** — `WR_MOCK_KERNEL=4.4.0 WR_MOCK_HAS_BBR=0 WR_MOCK_QDISC=fq_codel` -> sysctl 自动降级为 `cubic` + `fq_codel`，无 `bbr`。
+- [ ] **用例 4：Alpine Linux（OpenRC + apk）** — `WR_MOCK_OS_ID=alpine WR_MOCK_PKG=apk WR_MOCK_INIT=openrc` -> 探测正确，输出 OpenRC 服务路径与 musl 下载逻辑。
+- [ ] **用例 5：无 root 普通用户** — `WR_MOCK_IS_ROOT=0 WR_MOCK_INIT=ctl` -> 配置落盘在用户目录、跳过 sysctl、生成 `windrush-ctl.sh`。
+- [ ] **用例 6：IPv6-only VPS** — `WR_MOCK_IPV4="" WR_MOCK_IPV6=2001:db8::1` -> `uris.txt` 与探针 URL 中 IPv6 地址严格带方括号 `[2001:db8::1]`，无非法 URL。
+- [ ] **用例 7：NAT 端口映射** — `--port 9080 --public-host 203.0.113.20 --public-port 20080` -> `sing-box.json` 监听 `9080`，所有客户端文件写入 `203.0.113.20:20080`。
+- [ ] **用例 8：UDP 不通** — `--no-udp` -> 客户端 JS/YAML/Surge/Loon 均为 `udp: false`，`sing-box-client.json` 含 `"network": "tcp"`。
+- [ ] **用例 9：住宅 SOCKS5 回环** — `--mode relay --count 3 --target-proto socks --target-base 1080` -> `sing-box.json` 出站为 `type: "socks"`。
+
+### 5.2 产物合法性与安全校验
+
+- [ ] `sing-box.json` 与 `sing-box-client.json` 通过 `python3 -m json.tool` 校验（若本机有 `sing-box` 则同时通过 `sing-box check -c`）。
+- [ ] `flclash-override.js` 与 `clash-verge-override.js` 通过 `node --check`（若本机有 node）且不含未替换的 `__VPS_IP__` / `__PASSWORD_*__` 占位符。
+- [ ] `sub-base64.txt` base64 解码后与 `uris.txt` 完全一致；每条 `ss://` 符合 SIP002。
+- [ ] `probe204.py` 实测：访问配置的随机路径返回 `204`，访问 `/generate_204` 或 `/` 返回 `404`。
+- [ ] `credentials.txt`、`nodes.json` 与 `client/*` 权限全部为 `600`。
+- [ ] 全仓 `grep` 脱敏检查：无真实公网 IP（仅允许 RFC 5737/3849 文档段 `203.0.113.x`/`2001:db8::`）、无真实密码。
+
+### 5.3 向后兼容验收
+
+- [ ] 模拟 v1.0.0 已安装状态（仅存在旧版 `/etc/windrush/config.env` + `credentials.txt`，无 `probe_path`/`nodes.json`），执行 `server/upgrade.sh`：
+  - 原端口与密码 100% 保留；
+  - 原探针路径保持 `/generate_204` 不破坏旧客户端；
+  - 新客户端目录补齐全部 9 种格式。
+
+---
+
+## 6. 回滚办法
+
+1. **升级失败一键回滚到安装前备份**：
+   `server/uninstall.sh --restore /root/backup-windrush-upgrade-YYYYMMDDHHMMSS`（非 root 备份在 `~/.windrush-backups/`）：
+   - 停止当前服务（按 `WR_INIT` 自动适配 systemd / OpenRC / systemd-user / ctl）；
+   - 将备份的 `windrush-etc` 完整覆写回 `$WR_CONF_DIR`；
+   - 恢复 `99-windrush.conf` 并重载 sysctl（若有权限）；
+   - 重启 `windrush` 与 `windrush-probe`。
+2. **彻底卸载回滚**：
+   `sudo bash server/uninstall.sh`（或非 root `bash server/uninstall.sh`）：
+   - 清理 systemd / OpenRC / systemd-user / `windrush-ctl.sh` 服务与进程（兼容清理旧名 `latency-accel`）；
+   - 删除 `/etc/sysctl.d/99-windrush.conf` 并 `sysctl --system` 恢复系统默认内核参数；
+   - 默认保留 `$WR_CONF_DIR/credentials.txt` 防止误删（加 `--purge` 才清空配置目录）。
+3. **客户端零成本回滚**：原订阅与原节点全程未被修改，客户端禁用覆写脚本或切回原节点即 1 秒恢复。
+
+---
+
+**给 Muse 的执行指令**：按第 4 节文件清单直接落地 v1.1.0，写完后执行 `bash tests/test-matrix.sh` 跑通第 5 节全部 9 个模拟环境用例及语法/脱敏检查，全部绿灯后再提交。

@@ -3,6 +3,18 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.6.0 — 核心审计整治版
+
+Chen 批评「方案有很多问题，要解决这些问题而不是改莫名其妙的」+ DeepSeek 指出持续 TCP 对话越用越卡。agy 全面审计（docs/agy-core-audit.txt）后 P0 五项落地，砍边缘项：
+
+- **砍掉 v3.5 保温组**：45s 探活不断刷新空闲计时，把 cwnd 塌陷/被机场限速的劣化长连接保活锁死、NAT 映射钉死，是越用越卡直接元凶。闲置连接恢复自然过期重建。
+- **smux 有界化**：`max-connections 4/min-streams 1`（无界复用、一条连接可堵全部并发流）→ `max-streams: 4`，单连接最多承载 4 流，丢包队头阻塞波及面 100%→20%（20 并发机制模拟），保留连接复用热 TTFB。
+- **半死假活快速失败**：`tcp_retries2 15→6`（有数据在途判死约 13 分钟→约 13 秒）、keepalive 20/5/3、`tcp_fin_timeout 15`、收发缓冲上限 16MB→4MB 防 bufferbloat。
+- **晚高峰止抖**：`initcwnd/initrwnd 32→16`（首 RTT 突发 42KB→21KB，防机场 policer 尾部丢包）；前置 url-test `tolerance 40→100、interval 180→300、timeout 3000、max-failed-times 2、lazy: true`，不再为 40ms 抖动反复切换毁在途连接。
+- **QUIC 黑洞**：规则顶部拒绝 UDP443，强制 0ms 回退 TCP/H2，消除机场 UDP 不可靠导致的 0.3–3s 回退卡顿。
+- 住宅段止损：sing-box direct/socks outbound `connect_timeout: 5s`，死住宅口不拖死请求。
+- 诚实上限：热延迟物理地板 180–210ms、住宅 1.5s 四跳串联调参砍不动、机场晚高峰超售只能切机场、mihomo 无连接最大存活时间。测试 211/211。
+
 ## v3.5.0 — 隧道保温版
 
 每日改进：与 agy 讨论定版，Muse 落地。向后兼容 v3.4.0，不改服务端端口/密码/协议；`KEEPWARM_INTERVAL = 0` 即完全退回 v3.4.0 行为。

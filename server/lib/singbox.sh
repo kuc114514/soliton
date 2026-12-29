@@ -531,7 +531,7 @@ if "hy2" in protocols:
     print(f"[hy2] udp/{hy2_port} sni={hy2_sni} cert_sha256_pin={pin}"
           + (" (self-signed: clients must skip verify / pin this hash)" if self_signed else ""))
 
-outbounds = [{"type": "direct", "tag": "direct"}]
+outbounds = [{"type": "direct", "tag": "direct", "connect_timeout": "5s"}]
 rules = []
 
 if not remotes:
@@ -542,7 +542,7 @@ if not remotes:
             target = target_base + i
             if target_proto == "socks":
                 ob = {"type": "socks", "tag": f"loop-{port}", "server": "127.0.0.1",
-                      "server_port": target, "version": "5"}
+                      "server_port": target, "version": "5", "connect_timeout": "5s"}
                 if target_user: ob["username"] = target_user
                 if target_password != "CHANGE_ME_TARGET_PASSWORD": ob["password"] = target_password
             elif target_proto == "http":
@@ -568,10 +568,10 @@ else:
                   "server_port": r["port"], "method": r["method"], "password": r["password"]}
             if remote_mux:
                 ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_connections": 4, "min_streams": 1, "padding": False}
+                                   "max_streams": 4, "padding": False}
         else:
             ob = {"type": "socks", "tag": r["tag"], "server": r["host"],
-                  "server_port": r["port"], "version": "5"}
+                  "server_port": r["port"], "version": "5", "connect_timeout": "5s"}
             if r["username"]: ob["username"] = r["username"]
             if r["password"]: ob["password"] = r["password"]
         remote_obs.append(ob)

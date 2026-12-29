@@ -1,0 +1,29 @@
+逐条复审结论（风驰 v3.6.0 核心审计整治落地）：
+
+1. **砍 v3.5 保温组** — **PASS**  
+   消除无效后台保活/探测流量与半开连接堆积，降低连接状态维护与特征暴露面；211/211 及手机脚本 mock 通过说明无残留组引用。
+
+2. **smux `max-connections: 4 / min-streams: 1` 改 `max-streams: 4` 有界** — **PASS**  
+   从“限连接不限单连接流数（易触发 TCP HoL 队头阻塞）”改为“单连接流数有界（≤4）”，对高并发网页/应用延迟更友好。  
+   *核对点*：确认旧字段 `max-connections` 与 `min-streams` 已彻底删除（在 sing-mux/Mihomo 中与 `max-streams` 互斥）。
+
+3. **内核 `retries2=6`、`keepalive 20/5/3`、`fin15`、缓冲上限 4MB、`initcwnd 32->16`** — **PASS**  
+   - `tcp_retries2=6`（约 13–25s 断链收敛）与 `keepalive 20/5/3`（35s 死链探测兼顾 NAT 保活）、`fin_timeout=15` 节奏匹配，无过激断连风险；
+   - 4MB 缓冲上限在 150–200ms 跨境 RTT 下仍可支撑单流 160–200+ Mbps，同时有效防 bufferbloat/内存膨胀；
+   - `initcwnd 32->16` 显著降低首包突发在弱网/家用路由上的尾丢包与慢启动回退。
+
+4. **前置 `url-test`（`tolerance 100 / interval 300 / timeout 3000 / max-failed 2 / lazy: true`）** — **PASS**  
+   100ms 容差防抖、300s 惰性探测省电省流、3s 超时叠加 2 次失败快速切换，组合合理。  
+   *核对点*：确认 Mihomo 配置中键名为 `max-failed-times: 2`（而非简写 `max-failed`，否则会被 YAML 静默忽略）。
+
+5. **UDP 443 REJECT 规则顶部** — **PASS**  
+   置顶可在 DNS/GeoIP 解析前直接阻断 QUIC，迫使客户端即时回退 TCP/443，规避运营商 UDP QoS 与代理 UDP 封装开销。  
+   *核对点*：确认策略为 `REJECT` 而非 `REJECT-DROP`（避免客户端死等 QUIC 握手超时卡顿）。
+
+6. **sing-box outbound `connect_timeout: 5s`** — **PASS**  
+   显式收敛建连超时为 `"5s"`，避免黑洞节点拖慢故障切换；确认仅配置在实体拨号出站且为字符串格式 `"5s"`。
+
+---
+
+### 总结论：**PASS，准予发版**
+6/6 全部通过，**无阻断发版的必须修项**。上线前快速确认上述 3 个配置键/值核对点无误即可按 211/211 + Chen 手机脚本验证结果发版。

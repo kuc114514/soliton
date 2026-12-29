@@ -1,0 +1,194 @@
+# WindRush v3.1.0 设计与执行方案
+
+## 1. 版本号与范围取舍
+
+- **目标版本**：`v3.1.0`（完全向后兼容 `v3.0.0` 所有参数与行为，增量能力发布，不升大版本）
+- **优先级排序与取舍**（只留「能实测提速」或「明显降门槛」项）：
+
+| 优先级 | 方向 | 纳入项（v3.1.0 落地） | 明确砍掉（注水/玄学/违背原则） |
+| :--- | :--- | :--- | :--- |
+| **P0** | 真实提速验证 | `bench` 子命令（前后对比、冷/热 TTFB、握手/丢包诊断、自适应建议、诚实边界提示） | 不做全网测速排行、不做带宽跑满压测、不强行自动改写生产配置 |
+| **P0** | 易用性 | `--yes` 非交互、`--config` 复用、向导压到 ≤4 步、`uninstall`/`upgrade`、三段式错误提示 | 不做 Web UI / TUI 全屏花哨界面 |
+| **P1** | 直连深化 | BBR + `fq` + `tcp_slow_start_after_idle=0` 核验、PMTU 探测与 MSS 建议、本地 DNS 缓存检查、IPv4/IPv6 实测优选；TFO/优选入口 IP 设为默认关闭的 opt-in 实验项 | 砍掉盲目调大 `rmem`/`wmem`、魔改 BBR 内核、全局强制 Mux、内置公共优选 IP 扫描器 |
+| **P1** | 探测覆盖 | Docker/Compose 容器节点、Hiddify、v2ray-agent (mack-a)、sing-box 主流脚本、WARP/wgcf/WireGuard 出口、宝塔/1Panel 端口冲突只读探测 | 不做面板配置接管、不读容器 env/密钥、不做 Trojan/TUIC/ACME/多用户 |
+| **P2** | 文档与截图 | README 补齐 `v3.0.0` & `v3.1.0` 路线图；脚本化生成脱敏矢量 SVG 截图（向导、bench 对比、架构图） | 不手工截真机终端图（防 IP/密钥泄漏且不可复现） |
+
+---
+
+## 2. 真实提速验证设计（`bench`）
+
+### 命令接口
+```bash
+windrush bench --save before.json                  # 部署前基线采样
+windrush bench --compare before.json               # 部署后对比并输出诊断建议
+windrush bench --runs 5 --targets default --json   # 指定轮次与机器可读输出
+```
+- 兼容保留旧参数（如已有 `--bench` 标志则路由到同一模块）。
+
+### 核心可测指标（每轮区分冷连接 vs 复用/热连接）
+1. **DNS 解析耗时 (ms)**：分离首次解析与缓存命中耗时。
+2. **TCP 建连耗时 / RTT (ms)**：反映物理链路的延迟基线。
+3. **TLS 握手耗时 (ms) 与握手次数**：识别是否缺少会话复用/连接复用导致多 1-2 RTT。
+4. **TTFB（首字节时间，冷/热分开统计）**：最贴近网页/AI 流式响应体感。
+5. **UDP 可达性与短包丢包/抖动率**：判断链路是否适合 Hysteria2 或应保持 TCP/Reality。
+6. **小块吞吐（1MB 样本，限流保护）**：区分「低延迟但限速」与「真提速」。
+
+### 统计口径与诚实边界
+- 默认跑 5 轮，输出 **p50（中位数）+ p95 + 样本方差**，剔除首轮冷启动污染热连接统计。
+- **诚实边界提示**：
+  - 若 `after` 相对 `before` 的 TTFB p50 改善 `< 5%` 或出现负优化（如手机经机场中转叠加加速层），明确标注 **「未检测到有效提速 / 存在叠加负优化，建议保持原链路或回退」**。
+  - 明确声明：受晚高峰国际出口拥塞与物理光速限制，单次对比仅代表当前时段观测值。
+
+### 自适应建议引擎（只给可执行命令建议，不自动改配置）
+- `UDP 可通 && 丢包率 > 2%` → 建议启用 Hysteria2（或切 UDP 传输），并**关闭 TCP Mux**（避免队头阻塞）。
+- `丢包率 < 0.5% && 热连接 TTFB 显著低于冷连接` → 建议开启连接保活 + `tcp_slow_start_after_idle=0`。
+- `DNS 耗时 > 40ms` → 建议启用本地 DNS 缓存或切换就近 DoH/DoT 上游。
+- `PMTU < 1460` → 提示存在分片黑洞风险，给出 MSS clamping 建议值。
+
+---
+
+## 3. 直连加速深化：真提速 vs 玄学
+
+### 纳入（真提速，可实测验证）
+1. **拥塞控制与队列组合核验**：
+   - 必须同时核验 `net.core.default_qdisc=fq` 与 `net.ipv4.tcp_congestion_control=bbr`（仅开 BBR 不配 `fq` 会丧失 pacing 收益）。
+   - 写入独立 drop-in 文件 `/etc/sysctl.d/99-windrush.conf`（不改 `/etc/sysctl.conf`，卸载即干净还原）。
+   - 开启 `net.ipv4.tcp_slow_start_after_idle=0`（显著改善间歇性请求如网页浏览、AI 对话的首包延迟）。
+2. **PMTU 路径探测与 MSS 建议**：
+   - 通过 `ping -M do` 二分探测常见目标的路径 MTU；若检测到 `< 1460`（常见于 PPPoE/跨境隧道），给出准确 MTU/MSS clamp 配置建议。
+3. **DNS 路径优化**：
+   - 探测系统是否已有 `systemd-resolved` / `dnsmasq` / `smartdns` 本地缓存，仅在无缓存且实测解析慢时建议启用轻量化 DNS 缓存，避免每次建连重复查询。
+4. **IPv4 / IPv6 实测优选**：
+   - 双栈机器上实测双栈 RTT 与丢包；仅当 IPv6 实测 RTT 更低且丢包不高于 IPv4 时才启用 IPv6 优先，否则默认 IPv4 优先（防止多数廉价 VPS 的 IPv6 绕路）。
+
+### 实验项（默认关闭，需显式 `--experimental-*` 开启）
+- **TCP Fast Open (`tcp_fastopen=3`)**：先做真实连通性探针，确认中间盒不丢弃带 TFO 的 SYN 后才允许启用。
+- **优选入口 IP**：仅接受用户通过 `--entry-ips` / 配置文件传入自有候选 IP 列表做延迟优选，**不内置**任何第三方/公共 IP 扫描源。
+
+### 明确砍掉
+- 盲目拉大 `rmem_max`/`wmem_max` 至数十 MB（引发 Bufferbloat，拖慢交互 TTFB）。
+- 暴力修改 `tcp_tw_reuse` / `tcp_fin_timeout` 等高并发 Web 参数（单人/轻量直连无收益，NAT 下有副作用）。
+- 强制开启全局 Mux（弱网/丢包下队头阻塞严重）。
+- 第三方魔改内核/暴力发包脚本（破坏宿主机稳定性）。
+
+---
+
+## 4. 探测覆盖扩展（严守只读零泄漏）
+
+在 `detector.py` 现有能力上新增 6 类探测器，全部只读、超时保护（单探测器 ≤ 2s）、白名单字段输出：
+
+1. **Docker / Docker Compose**：
+   - 只读执行 `docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'`（无权限或未安装则静默跳过），扫描常见路径下的 `compose.yml` / `docker-compose.yml` 镜像名与端口映射。
+   - **红线**：严禁执行 `docker inspect` 读取 `Env` / 挂载文件内的密钥、UUID、Token。
+2. **Hiddify**：
+   - 检测 `/opt/hiddify-manager`、`hiddify-*` systemd 服务及监听端口。
+3. **v2ray-agent (mack-a)**：
+   - 检测 `/etc/v2ray-agent/` 目录与关联 xray/sing-box 服务及入站协议类型。
+4. **sing-box 官方/主流一键脚本**：
+   - 检测 `/etc/sing-box/config.json` 与 `sing-box` systemd unit，仅解析 `inbounds[].type`、`inbounds[].listen_port`、`outbounds[].type`。
+5. **WARP / wgcf / WireGuard 出口**：
+   - 检测 `wg0` / `warp` 网络接口、`warp-cli`、`wireproxy` 本地端口；传递给 `planner.py` 用于识别「已有 WARP 出口」，避免重复套娃或路由冲突。
+6. **宝塔 / 1Panel（仅冲突探测）**：
+   - 检测 `nginx` / `openresty` / `caddy` 对 `80`/`443` 及常见面板端口的占用，仅用于 `planner.py` 避让端口，**绝不读取或修改**面板配置。
+
+**零泄漏机制**：所有探测器输出统一经过 `sanitize.py` 白名单结构化模型（仅允许 `service`, `protocol`, `ports`, `runtime`, `has_warp`, `conflicts`），并对日志/JSON 输出做敏感字段正则兜底校验（`uuid|password|private_key|secret|token|auth` 出现即拦截/脱敏）。
+
+---
+
+## 5. 易用性改进
+
+1. **向导精简至 ≤ 4 步**：
+   - 第 1 步：自动探测并一行汇总现有环境 + 推荐模式（回车即确认）。
+   - 第 2 步：确认加速场景（直连 / 中转 / 指定 IP，默认采纳 planner 推荐）。
+   - 第 3 步：确认端口（自动避开探测到的已占用端口）。
+   - 第 4 步：打印变更预览（只改哪些文件、哪些 sysctl 项）并确认执行。
+   - 所有高级/实验选项折叠，仅在 `--advanced` 或配置文件中暴露。
+2. **非交互与配置复用**：
+   - 新增 `--yes` / `-y`：按 planner 推荐与安全默认值全自动执行，适配脚本化部署。
+   - 新增 `--config <file>` 与 `--save-config <file>`：默认将脱敏后的部署参数持久化到 `/etc/windrush/profile.json`，重装/迁移一键复用。
+3. **生命周期闭环**：
+   - `windrush uninstall`（兼容 `--uninstall`）：仅移除 WindRush 自身安装的 unit、`/etc/sysctl.d/99-windrush.conf`（并执行 `sysctl --system` 恢复）及 `/etc/windrush/`，**零触碰**宿主机原有节点/面板。
+   - `windrush upgrade`（兼容 `--upgrade`）：校验版本、备份当前配置、更新二进制/脚本、重载服务、自检失败自动回滚。
+4. **三段式错误提示**：
+   - 统一错误格式：`[原因] 端口 443 已被 nginx (PID 1234) 占用` → `[影响] 无法在该端口启动直连入口` → `[建议] 运行 windrush --port 8443 或使用 --mode router`。
+
+---
+
+## 6. 文档截图与 README 同步
+
+### README 改造位置
+1. **顶部简介后**：插入架构与场景决策图 `docs/assets/architecture.svg` + 向导交互效果图 `docs/assets/wizard-demo.svg`。
+2. **实测验证章节**：插入 `windrush bench --compare` 对比报告截图 `docs/assets/bench-compare.svg`（同时展示「有效提速」与「叠加负优化诚实提示」示意）。
+3. **路线图（Roadmap）**：补齐 `v3.0.0`（全覆盖只读探测 + 场景规划）与 `v3.1.0`（真实提速验证 + 直连深化 + 探测扩展 + 易用性闭环）条目。
+
+### 脚本化可复现脱敏生成方案
+- 新增 `scripts/gen_docs_assets.py`：
+  - 通过 `--demo-fixture`（固定 mock 数据：IP 使用 RFC 5737 保留网段 `203.0.113.10` / `198.51.100.20`，域名用 `example.com`，无真实密钥/主机名）捕获 CLI 真实渲染输出。
+  - 使用纯 Python ANSI-to-SVG 渲染器（或 `rich.Console(record=True).export_svg()`）生成矢量 SVG 存入 `docs/assets/`。
+  - CI/测试中增加脱敏扫描，确保 `docs/assets/*.svg` 不含私网/真实公网 IP 及敏感字段。
+
+---
+
+## 7. 文件级代码改动清单
+
+> 注：路径按当前仓库模块约定列出，Muse 落地时按实际包目录（如 `windrush/` 或根目录）对齐。
+
+| 文件 | 变更类型 | 关键设计与改动内容 |
+| :--- | :--- | :--- |
+| `bench.py` | **新增** | 实现 `bench` 子命令：DNS/TCP/TLS/TTFB(冷热)/UDP 丢包/1MB 吞吐采样、p50/p95 统计、`--save`/`--compare` 对比、自适应建议规则引擎、负优化诚实提示 |
+| `direct_tuning.py` | **新增** | 直连深化模块：BBR+`fq`+`tcp_slow_start_after_idle=0` 核验与 `/etc/sysctl.d/99-windrush.conf` 管理、PMTU 二分探测、DNS 缓存检测、IPv4/IPv6 实测优选；opt-in 实验项（TFO 探针、用户自带优选 IP） |
+| `sanitize.py` | **新增** | 探测输出白名单 schema 与全局脱敏过滤器（服务于 detector、profile 保存、日志与截图生成） |
+| `lifecycle.py` | **新增** | `uninstall` 与 `upgrade` 闭环实现：清点 WindRush 自有文件、备份/回滚机制、不触碰外部面板/节点断言 |
+| `detector.py` | **修改** | 新增 Docker/Compose、Hiddify、v2ray-agent、sing-box 脚本、WARP/wgcf/WireGuard、宝塔/1Panel 端口冲突 6 个只读探测器；统一接入 `sanitize.py` 与单探测器超时保护 |
+| `planner.py` | **修改** | 消费新增探测信号（已有 WARP 出口防套娃、Web 面板端口自动避让、双栈优选结果）；整合 `bench` 建议输出 |
+| `cli.py`（或入口主文件） | **修改** | 新增 `bench` / `uninstall` / `upgrade` 子命令；新增 `--yes`、`--config`、`--save-config`、`--advanced`、`--demo-fixture`；精简交互向导至 ≤4 步；统一三段式错误格式化；100% 兼容 v3.0.0 全部参数（`--detect-only`、`--mode auto\|egress\|router` 等） |
+| `scripts/gen_docs_assets.py` | **新增** | 基于 `--demo-fixture` 自动生成 `docs/assets/wizard-demo.svg`、`bench-compare.svg`、`architecture.svg` 并做脱敏校验 |
+| `docs/assets/*.svg` | **新增** | 生成并提交上述 3 张脱敏矢量图 |
+| `README.md` | **修改** | 补全 `v3.0.0` 与 `v3.1.0` 路线图；嵌入 3 张 SVG 图；补充 `bench`、`--yes`/`--config`、`uninstall`/`upgrade` 及实验项说明 |
+| `CHANGELOG.md` & 版本号文件 | **修改** | 升至 `v3.1.0` 并记录全部变更 |
+
+---
+
+## 8. 测试矩阵新增项（在现有 174 项基础上预计新增 ~70 项）
+
+1. **`tests/test_bench.py`（~18 项）**
+   - 冷/热 TTFB 分离计算、p50/p95 统计正确性；
+   - `--save` 与 `--compare` JSON 序列化/反序列化；
+   - 建议引擎分支：高丢包建议 Hy2+关 Mux、低丢包建议连接复用、DNS 慢建议缓存、PMTU 异常提示；
+   - 诚实边界：改善 `< 5%` 或变慢时必须输出负优化/无显著提速警告。
+2. **`tests/test_direct_tuning.py`（~14 项）**
+   - BBR + `fq` + `slow_start_after_idle=0` 核验与 `/etc/sysctl.d/99-windrush.conf` 生成；
+   - PMTU 探测解析与边界值处理；
+   - IPv4/IPv6 双栈回退逻辑（IPv6 慢或丢包时坚持 IPv4）；
+   - 实验项（TFO、优选入口 IP）默认关闭校验，未显式传入绝不生效。
+3. **`tests/test_detector_v31.py`（~18 项）**
+   - Mock 覆盖 Docker/Compose、Hiddify、v2ray-agent、sing-box、WARP/wgcf、宝塔/1Panel 端口占用；
+   - 零泄漏强测：输入含真实格式 UUID/Password/PrivateKey/Docker Env 的 fixture，断言探测器输出与日志中零泄漏；
+   - 只读强测：断言所有探测路径不触发任何写操作；超时优雅降级。
+4. **`tests/test_cli_usability.py`（~14 项）**
+   - 向导步数 ≤ 4 步回归测试；
+   - `--yes` 全自动无阻塞退出、`--config`/`--save-config` 往返一致性；
+   - `uninstall` 仅删 WindRush 自有文件，mock 同目录/同机已有面板文件完好无损；
+   - `upgrade` 失败回滚测试；三段式错误输出格式校验；
+   - v3.0.0 全量旧参数（`--detect-only`、`--mode` 等）向后兼容测试。
+5. **`tests/test_docs_assets.py`（~6 项）**
+   - 运行 `gen_docs_assets.py --check` 验证截图可复现生成；
+   - 扫描 `docs/assets/*.svg` 确认无真实公网 IP（仅允许 RFC 5737 示例段）且无敏感关键字。
+
+---
+
+## 9. 验收标准与回滚方案
+
+### 验收标准（全部满足才允许发版 `v3.1.0`）
+1. **测试全绿**：原有 174 项 + 新增 ~70 项（总计 ≥ 240 项）全部通过，零 skip/xfail 掩盖失败。
+2. **向后兼容**：v3.0.0 所有 CLI 参数、退出码、JSON schema 字段保持兼容。
+3. **默认安全**：所有实验项默认关闭；实机/容器沙盒验证安装 + 卸载后宿主机原有节点、sysctl、端口状态 100% 还原。
+4. **脱敏审计**：detector 输出、`profile.json`、`bench` 报告、`docs/assets/*.svg` 经敏感词与 IP 正则扫描零命中。
+5. **文档同步**：README 路线图含 `v3.0.0` 与 `v3.1.0`，3 张 SVG 在 GitHub 暗/亮模式下正常渲染；不发博客/Threads（待 Chen 另行批准）。
+
+### 回滚方案
+- **运行时回滚（用户侧）**：
+  - `windrush uninstall` 删除 `/etc/sysctl.d/99-windrush.conf` 并执行 `sysctl --system` 恢复原内核参数，移除 WindRush 自有服务与配置，不影响任何第三方节点。
+  - `windrush upgrade` 自动将旧配置与二进制备份至 `/etc/windrush/backup/<timestamp>/`，重启健康检查失败时自动恢复备份并退出非零码。
+- **版本回滚（仓库侧）**：
+  - 发版前打 `v3.1.0` tag 前先在独立发布分支完成全量测试；若发版后发现严重回归，直接发布 `v3.1.1` revert 问题模块（`bench`/`direct_tuning`/`lifecycle` 均为解耦模块，可独立降级或关闭），保留 `v3.0.0` 核心探测与规划路径不受影响。

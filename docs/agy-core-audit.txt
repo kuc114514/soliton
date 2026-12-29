@@ -1,0 +1,208 @@
+以下基于现状架构与硬约束（两分组通用多机场不可改、不做分流绕路、不直连），按**严重度由高到低**对 WindRush 核心问题做全面审计。所有配置字段均严格对齐 mihomo 与 sing-box 真实文档，不确定的版本差异已显式标注。
+
+---
+
+## 一、核心问题审计清单（按严重度排序）
+
+### 1. 长连接队头阻塞与“越用越卡”的级联恶化
+- **严重度**：**致命（P0）**——直接命中 Chen 与 DeepSeek 指出的“持续 TCP 对话越往后越卡”的核心症结。
+- **真实机理（7 重叠加）**：
+  1. **TCP-over-TCP 级联队头阻塞（HoL）**：手机→机场是外层隧道，机场→VPS 跑 `SS2022 + h2mux` 是内层 TCP。外层（移动网/晚高峰机场）只要丢 1 个包，外层重传期间内层 TCP 全部停摆，**该 `h2mux` 连接上所有并发 stream（对话 SSE、图片、心跳、后台同步）同时卡死**。
+  2. **拥塞窗口（cwnd）塌陷**：外层停摆拉高内层 RTT 触发内层 RTO，内层重传又加重外层拥塞，BBR 带宽估计失真或 cwnd 骤降；对话类长连接本身是间歇突发（发完等回复），恢复极慢。
+  3. **Socket 级 Bufferbloat**：VPS 未设 `tcp_notsent_lowat`，同一条 `h2mux` 连接里只要混进一条大流量流（图片/文件/视频），内核发送缓冲区会被灌满数 MB，后进来的交互式对话帧必须在队列尾部干等数百毫秒到数秒。
+  4. **h2mux 流控窗口争抢**：`h2mux` 底层是 HTTP/2 单连接共享连接级流控窗口；某条慢速/卡住的 stream 消耗窗口或阻塞帧调度，连带拖慢同连接所有 stream。
+  5. **连接老化不回收**：mihomo `smux`（底层 `sing-mux`）**没有**连接最大存活时间（max-age）或按延迟淘汰机制。`max-connections: 4, min-streams: 1` 建满 4 条连接后，只要不报错不断开，就一直复用。
+  6. **v3.5 隐藏保温组把“坏连接”强行续命锁死**：45s 穿节点探 `204`（`lazy: false`）每 45 秒就往老化的 `h2mux` 隧道里塞一条流，**不断刷新客户端、机场 NAT、VPS 三端的空闲计时器**，导致已经 cwnd 塌陷或被机场限速的劣化连接永远无法靠空闲超时自然回收。
+  7. **机场 NAT/后端映射钉死**：机场中转通常在 TCP 建连时做负载均衡，且常对长存活大字节单流做 QoS 限速。劣化连接被保温组锁死后，流量永远钉在劣化的香港中转节点/NAT 元组上。
+- **治本解法**：
+  1. **立刻彻底砍掉 v3.5 隐藏保温组**，让闲置/劣化连接自然过期重建。
+  2. **客户端 `smux` 做 A/B 切换，主推直接关闭 `smux`（`enabled: false`）**：持续 TCP 对话（LLM SSE/WebSocket/SSH/HTTP2）本身就是单条复用长连接，套 `h2mux` 对长对话零收益、纯增跨流 HoL 与老化锁死风险。关闭后每条新目标域名建连仅多 1 次 HK↔US RTT（~140-170ms），彻底消灭跨流 HoL 和连接池污染。
+  3. 若实测后 Chen 坚持保留 `h2mux` 以保 210ms 热 TTFB：则必须把 `max-connections`/`min-streams` 切换为 `max-streams` 控流（**注意**：sing-mux 中 `max-streams` 与 `max-connections`/`min-streams` 互斥，必须删掉后两者），并在 VPS 内核加 `tcp_notsent_lowat` 抑制发送队列膨胀。
+- **能否在仓库层落地**：**完全可落地**（客户端覆写模板 + 生成器 + 服务端内核脚本）。
+- **具体参数值**：
+  - 覆写模板/生成器：删除隐藏保温组；主推 `smux: { enabled: false }`（若保留 mux 做对比组，则用 `smux: { enabled: true, protocol: h2mux, max-streams: 4, padding: false, only-tcp: true }`，删除 `max-connections` 和 `min-streams`）。
+  - VPS 内核脚本（`/etc/sysctl.d/99-windrush.conf`）：
+    - `net.ipv4.tcp_notsent_lowat = 16384`
+    - `net.ipv4.tcp_slow_start_after_idle = 0`
+    - `net.ipv4.tcp_wmem = 4096 65536 4194304`（压低最大发送缓冲上限至 4MB，防 BBR 在限速链路灌满队列）
+    - `net.ipv4.tcp_rmem = 4096 131072 4194304`
+- **风险**：关闭 `smux` 后，冷访问全新域名首包 TTFB 会从 ~210ms 上升到 ~350-400ms（增加 1 次 HK↔US TCP 握手），但持续对话和晚高峰尾延迟会大幅平稳。
+
+---
+
+### 2. 半死连接假活、无快速失败（“转圈十多秒甚至几分钟不动”）
+- **严重度**：**致命（P0）**
+- **机理**：
+  - 当前 VPS 配了 `keepalive 30/10/3`（60 秒探测），客户端 `keep-alive-idle/interval: 15`。但 **TCP keepalive 只在连接完全空闲时生效**！
+  - 一旦对话正在传输（有未确认数据在途），决定连接何时判死的不是 keepalive，而是 Linux 内核的 `net.ipv4.tcp_retries2`——**默认值是 15，对应约 13~30 分钟！**
+  - 当手机切 4G/5G/Wi-Fi、机场中转瞬间闪断或丢弃 NAT 表项时，连接进入半死状态，客户端和 VPS 都在疯狂退避重传、既不报错也不重连，App 表现为“假活卡死”。
+  - 此外，客户端 `url-test` 探的是 `VPS:18080/generate_204`，走的是短连接，完全感知不到已建立的 `9080` 长连接已经半死。
+- **治本解法**：
+  - VPS 压低 `tcp_retries2` 让有数据在途的死连接在 **~6-15 秒**内强制 RST/超时，触发客户端和上层 App 快速重连。
+  - 缩短服务端与客户端的空闲 keepalive 与 outbound `connect_timeout`。
+- **能否在仓库层落地**：**完全可落地**（VPS 内核脚本 + sing-box 配置 + 客户端覆写模板）。
+- **具体参数值**：
+  - VPS 内核脚本：
+    - `net.ipv4.tcp_retries2 = 6`（约 6~13 秒快速失败；若移动网极弱可放宽到 `7`）
+    - `net.ipv4.tcp_keepalive_time = 20`
+    - `net.ipv4.tcp_keepalive_intvl = 5`
+    - `net.ipv4.tcp_keepalive_probes = 3`（空闲 35 秒判死，替代原 60 秒）
+    - `net.ipv4.tcp_fin_timeout = 15`
+  - 客户端覆写模板（mihomo 全局）：保持 `keep-alive-idle: 15`、`keep-alive-interval: 15`（或微调为 `15`/`5`；注：mihomo 无 `tcp_retries2` 配置，由 Android/iOS 内核决定）。
+  - 服务端 sing-box `outbounds`（direct/socks）：显式设置 `connect_timeout: "5s"`；`tcp_keep_alive: "20s"`、`tcp_keep_alive_interval: "5s"`（**不确定标注**：`tcp_keep_alive` / `tcp_keep_alive_interval` 需 sing-box 1.10+ 支持，低于此版本会报未知字段，落地前需核对 VPS 上 sing-box 版本）。
+- **风险**：`tcp_retries2 = 6` 在极差弱网（如电梯/地铁连续丢包 >10 秒）下会比默认更早断连，但对交互式对话而言“早断早重连”远好于假活卡死。
+
+---
+
+### 3. 机场单路径依赖与前置切换毁连接池
+- **严重度**：**高（P0）**
+- **机理**：
+  - 现状 `url-test` 用 `tolerance: 40` 探 `VPS:18080/generate_204`。晚高峰 HK 中转正常 RTT 抖动轻易超过 40ms，导致分组在多个机场节点间**高频来回切换**。
+  - 每次 `url-test` 切换前置 `dialer-proxy`：要么已有长连接继续挂在刚被判劣化的旧机场节点上直到死掉，要么新建连接全落到新节点导致连接池碎片化；如果开了 `h2mux`，新节点冷启动还要重新建立整套隧道，造成周期性卡顿波峰。
+  - 同时，单靠 `204` 一次极小包的延迟测速，无法区分“空载延迟低但晚高峰严重丢包限速”的垃圾节点。
+- **治本解法**：
+  - **拉大 `tolerance` 与拉长 `interval`，给 `url-test` 明确止抖（迟滞效应）**：宁可容忍 80-100ms 的延迟差，也绝不在晚高峰为省 40ms 反复切换毁掉在途连接。
+  - 显式设置 `timeout` 与 `max-failed-times`，确保真正死掉的机场节点能快速踢出，而只是抖动的节点不被误切。
+- **能否在仓库层落地**：**完全可落地**（客户端覆写模板 / 生成器）。
+- **具体参数值**：
+  - mihomo `url-test` 组：
+    - `interval: 300`（原若过短则拉长到 300s；非活跃期不主动探）
+    - `tolerance: 100`（从 40 提高到 100ms，大幅压低晚高峰误切换）
+    - `timeout: 3000`（ms，防测速挂起）
+    - `max-failed-times: 2`（连续 2 次探活失败立即切节点，配合快速故障转移；mihomo 支持此字段，默认 5）
+    - `lazy: true`（严禁全局 `lazy: false` 后台空转）
+    - `expected-status: "204"`
+- **风险**：当某香港节点延迟缓慢劣化（例如从 40ms 涨到 130ms 但未断）时，切换响应会比 `tolerance: 40` 慢；这是稳定性和极致低延迟之间的必要权衡。
+
+---
+
+### 4. 晚高峰 P95 劣化与 `initcwnd 32` 突发丢包反噬
+- **严重度**：**高（P0）**
+- **机理**：
+  - 现状 VPS 路由表设了 **`initcwnd 32`（32 × 1360B ≈ 43.5KB 首 RTT 突发）**。在专线/空载下看着快，但在晚高峰拥塞链路或机场限速器（Token Bucket Policer）下，首包一口气砸出 32 个包会**瞬间打满浅队列触发尾部丢包**，直接把连接打进丢包恢复，反而把 P95 拉爆。
+  - 加上机场共享带宽晚高峰超售，BBRv1 在 policer 限速下容易高估带宽，持续制造 1-2% 的丢包，叠加 `h2mux` 后放大为全流卡顿。
+- **治本解法**：
+  - 将 VPS `initcwnd` 从 `32` 回调至保守安全值 `10` 或 `16`（同时把 `initrwnd` 设为 `16` 或保持默认）。
+  - 保持 `MSS 1360`（避免双重封装分片/PMTU 黑洞）与 `BBR + fq`，配合问题 1 的 `tcp_notsent_lowat` 和 `tcp_wmem` 上限控制。
+  - **禁止**在晚高峰波动的机场链路上开启 `brutal` / `brutal-opts`（Brutal 靠固定速率硬发包，在机场超售限速下会制造灾难性丢包和被机场风控）。
+- **能否在仓库层落地**：**完全可落地**（VPS 内核/路由脚本）。
+- **具体参数值**：
+  - 路由表：`ip route change default ... initcwnd 16`（建议在晚高峰对比 `10` 与 `16`，严禁用 `32`），`advmss 1360` 保留。
+  - sysctl：`net.core.default_qdisc = fq`、`net.ipv4.tcp_congestion_control = bbr` 保留。
+- **风险**：空载测单文件大包首 RTT 吞吐略低于 `initcwnd 32`，但晚高峰 P95 丢包率与尾延迟会显著改善。
+
+---
+
+### 5. 住宅段 1.5s 延迟（9081-9087 回环住宅 SOCKS5）
+- **严重度**：**高（P0/P1 边界——体验极差但大部分属架构上限）**
+- **机理**：
+  - 链路长达 **4 跳串联**：`手机 → 机场 HK(~40ms) → RackNerd US(~160ms) → 筋斗云等第三方 SOCKS5 网关(TCP+SOCKS5 认证握手 2 RTT) → 住宅终端出口 → 目标网站(TCP+TLS 2-3 RTT)`。
+  - 第三方住宅 SOCKS5 代理不支持 `sing-mux` 复用，每个新连接都要重新经历 SOCKS5 认证 + 住宅端拨号/建连；且住宅出口本身是民用宽带，上行小、抖动大、随时掉线。
+- **治本解法**：
+  - **可做部分（压榨可控损耗）**：
+    1. 服务端对 9081-9087 出口的 `socks` outbound 配置明确 `connect_timeout: "5s"`，避免死住宅 IP 卡死请求。
+    2. 如果 sing-box 侧住宅 SOCKS5 是域名而非纯 IP，服务端配置本地 DNS 缓存避免每次解析住宅网关域名。
+    3. 对同一住宅供应商多出口做 sing-box `urltest` 健康剔除（只在 VPS 内部对住宅口做低频探活，不增加客户端复杂度）。
+  - **不可解部分**：详见第二章“架构固有上限”。
+- **能否在仓库层落地**：**部分可落地**（服务端 sing-box 配置优化超时与健康剔除；但无法把 1.5s 压到 300ms）。
+- **具体参数值**：
+  - sing-box `socks` outbound：`connect_timeout: "5s"`；若用 `urltest` 包裹多个住宅口：`interval: "5m"`、`tolerance: 200`、`idle_timeout: "30m"`（避免对按流量/连接计费的住宅代理频繁探活）。
+- **风险**：对住宅代理做频繁健康检查会消耗住宅流量额度或触发供应商限频，探活间隔必须 ≥5 分钟且开启 `idle_timeout`。
+
+---
+
+### 6. 冷启动 0.7–1.1s
+- **严重度**：**中（P1）**
+- **机理**：
+  - 冷启动 = 客户端 DNS 解析（或机场节点域名解析） + 手机↔机场握手 + 机场↔VPS 握手 + VPS DNS 解析 + VPS↔目标 TCP/TLS 握手。
+  - 在 `HK(40ms) + US(160ms)` 的物理底噪上，任何一次串行 DNS 解析（+50~150ms）或 `dialer-proxy` 域名未并发解析，都会直接把冷启动推到 0.7~1.1s。
+- **治本解法**：
+  - 客户端开启 `tcp-concurrent: true`（多 IP 并发拨号）与 `enhanced-mode: fake-ip`（省去客户端本地等待 DNS 返回再发起 TCP 的 1 次完整 RTT）。
+  - 服务端开启 `tcp_fast_open: true`（若 VPS 与机场中转支持，可省 1 RTT；不支持则自动无损回退），并优化服务端 DNS 缓存（见问题 7）。
+- **能否在仓库层落地**：**完全可落地**（客户端覆写模板 + 服务端 sing-box 配置）。
+- **具体参数值**：
+  - mihomo 全局：`tcp-concurrent: true`、`dns.enhanced-mode: fake-ip`。
+  - sing-box `inbounds`：`tcp_fast_open: true`（VPS 内核需同步 `net.ipv4.tcp_fastopen = 3`）。
+- **风险**：`fake-ip` 对极少数需要真实 IP 的特殊 App（如部分银行/内网工具）需配置 `fake-ip-filter`；`tcp_fast_open` 在部分老旧 NAT/机场上可能被丢 SYN+data 触发回退增加 1s 延迟（需实测验证后再留，不行立即关）。
+
+---
+
+### 7. DNS 冷解析拖慢首包
+- **严重度**：**中（P1）**
+- **机理**：
+  - 客户端侧：若 `proxy-server-nameserver`（解析机场节点域名）响应慢，冷启动时连机场都要卡 DNS。
+  - VPS 侧：sing-box 收到目标域名后在 VPS 现场解析，若上游 DNS 抖动或 TTL 过期无预取/无 serve-stale，每次 TTL 过期都要白等一次远程 DNS 查询（50~200ms），且 RackNerd 机房默认 DNS 往往不稳定。
+- **治本解法**：
+  - 客户端：启用 `dns.cache-algorithm: arc`，明确指定快速国内 DoH/UDP 给 `proxy-server-nameserver`（如 `223.5.5.5`、`119.29.29.29`）。
+  - VPS 侧：在 RackNerd 本机跑轻量 DNS 缓存（如 `unbound` 或 `dnsmasq`/`systemd-resolved`）或 sing-box 内置 DNS 直连 `1.1.1.1`/`8.8.8.8`（UDP 走机房内网直出延迟通常 <5ms），若用 `unbound` 可开 `prefetch: yes` + `serve-expired: yes`，把热域名冷解析降到 0ms。
+- **能否在仓库层落地**：**完全可落地**（客户端覆写模板 + VPS 部署/sing-box 配置）。
+- **具体参数值**：
+  - mihomo：`dns.cache-algorithm: arc`、`dns.proxy-server-nameserver: ["223.5.5.5", "119.29.29.29"]`。
+  - sing-box `dns`：指向本机 `127.0.0.1:53`（若装 `unbound` 开启 `prefetch: yes`、`serve-expired: yes`）或直连 `udp://1.1.1.1` + `udp://8.8.8.8`（RackNerd 机房直连延迟极低，且避免 DoH 自身建连开销）。
+- **风险**：`serve-expired` 极少数情况下会返回刚切换 IP 的旧记录（通常几秒内后台刷新，对 CDN 影响极小）。
+
+---
+
+### 8. UDP/QUIC 未加速与 QUIC 黑洞回退卡顿
+- **严重度**：**中（P1）**
+- **机理**：
+  - 现状 `smux` 开了 `only-tcp: true`，UDP 流量（包括浏览器/App 默认优先尝试的 HTTP/3 / QUIC 443）走裸 SS2022 UDP 穿机场到 VPS。
+  - 大多数机场中转对 UDP 限速、高丢包，甚至 NAT 映射 15-30 秒就超时；导致客户端发起 QUIC 443 后收不到回包，必须干等浏览器 Happy Eyeballs/QUIC 超时（通常 300ms~3s）才回退到 TCP HTTP/2，用户体感就是“网页/App 经常顿一下才刷出来”。
+- **治本解法**：
+  - 既然机场 UDP 不可靠且无法改走直连，**治本办法不是去“加速 UDP”，而是主动拒绝 UDP 443（QUIC），强制浏览器/App 0ms 瞬时走 TCP HTTP/2**（注意：这不是“分流绕路”，是屏蔽失效的 QUIC 探测避免黑洞等待）。
+  - 若有语音/游戏等刚需 UDP，仅放行非 443 UDP。
+- **能否在仓库层落地**：**完全可落地**（客户端覆写模板规则或服务端 sing-box 路由规则）。
+- **具体参数值**：
+  - mihomo `rules` 顶部加：`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT-DROP`（或 `REJECT` 让客户端立刻收到 ICMP/重置而不是干等超时；推荐 `REJECT` 实现最快回退）。
+- **风险**：极少数强依赖 QUIC 443 的专有协议（几乎没有，所有主流 HTTP/3 均有完整 TCP/H2 回退）会受影响；YouTube/Google/Cloudflare 实测拒绝 UDP 443 后反而更稳。
+
+---
+
+### 9. 服务端单点与无隔离（单 RackNerd VPS + 单进程）
+- **严重度**：**中低（P2，平时无感，出事全挂）**
+- **机理**：
+  - 单台 RackNerd 廉价 VPS 承载全部流量（9080 落地 + 9081-9087 住宅转发），且所有端口在同一 sing-box 进程内。
+  - RackNerd 属于低价超售 VPS，存在母鸡 CPU steal 飙升、机房路由绕路或短暂失联风险；单进程内某个住宅出口异常堆积连接（fd 耗尽或内存暴涨）会连带拖垮 9080 主落地。
+- **治本解法**：
+  - 仓库层可做进程资源保护（systemd `LimitNOFILE=65535`、`MemoryMax`、`Restart=always`、`RestartSec=2s`）和连接数监控告警。
+  - 真正的单点消除需要第二台异地 VPS 作为 `fallback` 落地（这属于资源/预算层扩容，非纯配置可解）。
+- **能否在仓库层落地**：**部分可落地**（systemd 守护与隔离脚本可落地；物理双活需增加一台 VPS）。
+- **具体参数值**：
+  - systemd service：`LimitNOFILE=65535`、`Restart=always`、`RestartSec=2`。
+- **风险**：低。
+
+---
+
+## 二、诚实说明：架构固有上限（以下问题配置调优解决不了）
+
+为了不再做“莫名其妙的边缘折腾”，以下物理与架构硬上限必须向 Chen 明确摊牌：
+
+1. **热/冷延迟的物理下限**：`手机 → 香港机场(~30-50ms) → 美国 RackNerd(~140-170ms)` 光速+路由底噪固定在 **~180-210ms**。关闭 `h2mux` 后，新域名首包多 1 次 HK↔US 握手，物理下限必然在 **~350-400ms**；保留 `h2mux` 最低也就 ~210ms，不可能再通过调参压缩到 100ms 级。
+2. **住宅段 1.5s 无法变成 300ms**：`香港中转 → 美国 VPS → 住宅 SOCKS5 网关 → 民用住宅宽带 → 目标站` 四跳串联，其中第三方住宅代理自身的建连与民用宽带上行延迟就占了 **0.8~1.2s**。仓库层调优最多砍掉 10~20% 的超时/DNS 损耗，**不可能**把住宅段做到接近直连落地的体验。想根本降住宅延迟，唯一路径是换更靠近目标/更高质量的静态原生 IP VPS，而不是继续调现有回环 SOCKS5 参数。
+3. **机场晚高峰超售与 QoS 无法靠客户端/VPS 彻底根治**：两分组通用多机场且不直连的前提下，所有流量必须过机场。如果某机场晚高峰全线丢包 >3% 或全线限速，客户端只能通过 `url-test` 切到另一家机场的节点，无法凭空变出带宽。
+4. **mihomo/sing-mux 的协议能力上限**：mihomo 的 `smux` 模块**没有** `max-connection-age`（连接最大存活时间）或按 RTT 自动淘汰单条劣化 TCP 的机制。只要开了 `h2mux`，就无法在客户端配置层面实现“每 10 分钟平滑轮换底层 TCP”。
+
+---
+
+## 三、执行清单
+
+### P0 本轮必做清单（共 5 项，全部可实测验收）
+
+| 序号 | 改动项 | 落点 | 实测验收标准（量化指标 / 故障消除） |
+| :--- | :--- | :--- | :--- |
+| **1** | **砍掉 v3.5 隐藏保温组** | 客户端覆写模板 / 生成器 | 消除“劣化连接被 45s 探活锁死”故障模式；连续 30 分钟长对话测试中，闲置后新开请求不再复现持续降速，机场端无效探活连接数归零。 |
+| **2** | **关闭 `smux`（`enabled: false`）并与有界 `max-streams: 4` 做 A/B 实测定版** | 客户端覆写模板 / 生成器 | 模拟“后台跑下载 + 前台持续 SSE 对话 20 分钟”混合压测：关闭 `smux` 应**彻底消除跨流 HoL 卡顿**，交互 P95 延迟改善 **≥30%**（若保留 `max-streams: 4` 必须同步验证无老化恶化才可留，否则直接定版关 mux）。 |
+| **3** | **VPS 内核防膨胀与快速失败调优**（`tcp_notsent_lowat=16384`、`tcp_retries2=6`、`initcwnd` 从 `32` 降回 `16`、`tcp_wmem` 上限压到 `4MB`、`tcp_slow_start_after_idle=0`） | VPS 内核脚本 | ① 断网/切网半死连接从“假活卡死 >60s”缩短为 **≤15s 快速报错重连**；② 晚高峰（20:00-23:00）连续 200 次请求 P95 延迟或丢包重传率改善 **≥10%**。 |
+| **4** | **前置 `url-test` 止抖调优**（`tolerance: 40 → 100`、`interval: 300`、`timeout: 3000`、`max-failed-times: 2`、`lazy: true`） | 客户端覆写模板 / 生成器 | 晚高峰 1 小时观测日志：前置香港节点无效切换次数下降 **≥70%**，消除因 40ms 抖动导致的在途长连接反复被腰斩。 |
+| **5** | **客户端屏蔽 UDP 443（`REJECT`）消除 QUIC 黑洞回退** | 客户端覆写模板 | 访问 Google/YouTube/Cloudflare 抓包/日志验证 0 次 QUIC 超时回退，冷开网页 P95 卡顿（>1s 异常毛刺）消除或减少 **≥10%**。 |
+
+### P1 后续迭代清单
+1. **DNS 冷解析优化**：客户端配 `cache-algorithm: arc` + `fake-ip` + 固定 `proxy-server-nameserver`；VPS 本机部署 `unbound`（开 `prefetch` + `serve-expired`）或 sing-box 直连 `1.1.1.1`/`8.8.8.8` UDP。
+2. **住宅段（9081-9087）止损**：sing-box `socks` outbound 补齐 `connect_timeout: "5s"` 与低频（≥5m）健康剔除，避免死住宅 IP 拖慢整体。
+3. **VPS 进程守护与监控**：补齐 systemd `LimitNOFILE=65535` + 自动重启 + 晚高峰 P50/P95/重传率定时埋点，后续改动一律拿压测数据说话，不再盲改。
+4. **多落地容灾评估**：若 RackNerd 自身母鸡抖动频发，评估增加第二台高线路质量落地做 `fallback`（需 Chen 拍板预算）。
+
+### 明确砍掉的边缘项（立刻停止投入）
+1. **砍掉 v3.5 隐藏保温组（45s 探 204, `lazy: false`）**：不仅无益，而且是导致劣化 TCP 与机场 NAT 钉死、长对话越来越卡的直接元凶。
+2. **停止折腾 provider 订阅形态 / 节点命名花活 / 分组美化**：对链路质量、P95、长连接稳定性零贡献，纯粹制造维护复杂度。
+3. **禁止盲目堆砌“伪加速”参数**：包括 `initcwnd 32`（晚高峰负优化）、`brutal`（在机场限速下制造丢包与风控）、无依据的 `padding: true`（纯增包头开销与分片风险）。

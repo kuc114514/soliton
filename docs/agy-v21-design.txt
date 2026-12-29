@@ -1,0 +1,242 @@
+# WindRush 全覆盖版（`v3.0.0`）架构与实施总方案
+
+> **合规与边界说明**：本次按要求纯方案输出，未读取本地仓库文件。文末代码改动清单基于 v2.0.1 现状（`relay`/`direct`/`kernel-only` 三模式、SS2022+h2mux、Reality/Hy2 opt-in、204 探针、全客户端生成、151 项测试）按模块化边界设计；进入编码前由 **agy** 先与现存目录树做 1:1 映射对齐，复用既有代码不推倒重写。对外传播遵循约束：**不发博客、不发 Threads，所有能力诚实标注物理与网络边界**。
+
+---
+
+## 一、版本命名与核心定位
+
+- **版本号**：**`v3.0.0`**（代号：`Universal` / 全覆盖版）
+  - **命名理由**：从“以中转为主、手动选模式”升级为“**自动探测 + 场景自适应 + 直连优先全覆盖**”，属于用户入口与架构级演进，应升主版本号；同时完整向下兼容 v2.0.1 的 CLI 参数与原 `relay`/`direct`/`kernel-only` 行为，不破坏老用户脚本。
+- **能力优先级（严格写入默认引导与决策权重）**：
+  1. **直连加速（默认第一优先）**：单 VPS 干净建站、已有节点无损提速、弱网双栈抗丢包。
+  2. **中转提速（第二优先）**：复用 v2.0.1 实测最优的 **原加速层（SS2022 + h2mux）**；**`v2 实验出口` 严格保持默认关闭**（沿用实测纠偏结论，仅保留 `--experimental-v2-egress` 供对照）。
+  3. **指定 IP / 住宅出口（第三优先）**：面向流媒体/AI/风控业务，将指定流量或全局流量无损路由至外部住宅 SOCKS5/HTTP/WireGuard/链式落地。
+
+---
+
+## 二、探测引擎设计（零凭据读取、零外泄）
+
+### 2.1 设计红线
+1. **只读不写**：探测阶段绝对不修改任何文件、不重启任何服务、不发送外部遥测请求。
+2. **绝不读取/外泄凭据**：任何 `uuid`、`password`、`privateKey`、`shortIds`、`key`、`secret`、`token`、`auth` 字段在解析器入口直接丢弃，**不进内存结构体、不打日志、不进诊断包、不回显终端**。
+3. **2 秒内完成**：纯本地系统调用与只读文件扫描，不卡住安装流程。
+
+### 2.2 四层只读探测链路
+
+| 层级 | 探测手段 | 提取信息（严格白名单） | 防泄漏措施 |
+| :--- | :--- | :--- | :--- |
+| **L1 进程与服务** | `systemctl list-units`、`/proc/<pid>/comm`、`/proc/<pid>/cmdline`、`docker ps --format` | 已知引擎名（`xray`/`v2ray`/`sing-box`/`hysteria`/`ssserver`/`trojan`/`mihomo`/`snell`/`naive`）、面板存在性（`x-ui`/`3x-ui`/`s-ui`/`marzban`）、`-c/--config` 路径 | 仅提取二进制名与配置文件路径，**正则剔除命令行内联密码参数**（如 `-k`、`--password`、`--auth`）；Docker 仅看镜像名与端口映射，**严禁 `docker inspect` 环境变量** |
+| **L2 监听端口** | `ss -tulnp`（回退读 `/proc/net/tcp*` & `udp*`） | `PID -> 监听地址(127.0.0.1/0.0.0.0/::) + 端口 + TCP/UDP` | 无敏感信息；用于 100% 精准端口避让 |
+| **L3 配置元信息** | 独立白名单 JSON/YAML/TOML 解析器 | 仅抽取 `inbounds[].protocol`、`port`、`listen`、`streamSettings.network`、`streamSettings.security`、`outbounds[].type` | **严禁整份读取进日志或用 grep 扫明文**；面板类（3x-ui/s-ui/Marzban）**禁止读取 SQLite 用户表**，直接标记 `managed_by_panel=true` |
+| **L4 内核与网络** | `/proc/sys/net/*`、`uname -r`、`systemd-detect-virt`、网卡/路由表 | 内核版本、BBR 可用性、虚拟化类型（KVM/LXC/OpenVZ）、IPv4/IPv6 双栈、是否内网/软路由特征（RFC1918 + TPROXY/TUN/OpenWrt） | 识别 OpenVZ/受限 LXC 时自动降级内核调优，诚实提示不可写 sysctl |
+
+### 2.3 脱敏输出结构（`EnvironmentProfile`）
+```json
+{
+  "host_role": "vps | router | restricted_container",
+  "kernel_caps": { "can_sysctl": true, "has_bbr": true, "has_fq": true, "ram_mb": 1024 },
+  "network_caps": { "ipv4": true, "ipv6": true, "mtu": 1500 },
+  "detected_nodes": [
+    {
+      "engine": "xray",
+      "protocol": "vless",
+      "transport": "tcp",
+      "security": "reality",
+      "l4": "tcp",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "managed_by_panel": false
+    }
+  ],
+  "occupied_ports": { "tcp": [22, 80, 443], "udp": [443] }
+}
+```
+> 探测完成后向用户打印一张清晰摘要表（已发现节点/端口/内核状态/推荐方案），经确认（或 `--yes`）后再执行。支持 `--detect-only` 纯体检模式。
+
+---
+
+## 三、场景决策树（自适应覆盖全用户）
+
+```text
+[启动 WindRush]
+   │
+   ▼
+[运行探测引擎 -> EnvironmentProfile]
+   │
+   ├─► 特征 = 软路由/旁路由 (OpenWrt / 内网网关 / TPROXY)
+   │      └─► 【场景 R：软路由优化模式】
+   │            绝不启公网服务端；仅做内核/conntrack/MTU 优化 + 生成 Mihomo/sing-box/PassWall/OpenClash 配置
+   │
+   └─► 特征 = 公网 VPS
+          │
+          ├─► 用户目标 = 1. 直连加速（默认主路径）
+          │      ├─► 无已有节点 ──► 【S1-A 干净直连】
+          │      │                    L0 内核底座 + 一键部署 Reality(TCP) [主] + Hy2(UDP) [弱网可选/双栈]
+          │      ├─► 已有现代节点 (Reality / Hy2 / TUIC) ──► 【S1-B 已有现代节点无损提速】
+          │      │                    默认仅开 L0 内核底座（不重复造轮子、不碰原节点）；
+          │      │                    可选 L1 并行补齐互补协议（如已有 Reality 则并行补 Hy2 抗丢包）
+          │      └─► 已有传统节点 (裸SS / VMess / Trojan / WS+TLS) ──► 【S1-C 传统节点并行升级】
+          │                           L0 内核底座 + L1 并行新端口部署 Reality/Hy2，原节点 100% 保留兜底
+          │
+          ├─► 用户目标 = 2. 中转提速
+          │      ├─► 双 VPS 自建中转 ──► 【S2-A 标准中转】
+          │      │                         复用 v2.0.1 原加速层 (SS2022 + h2mux)，v2 实验出口默认关
+          │      ├─► 已有落地机 + 新增入口机 ──► 【S2-B 无损接管中转】
+          │      │                               落地机仅做 L0 优化或开并行 Relay 接收端；入口机转发至落地
+          │      └─► 机场中转 / 已有上游订阅 ──► 【S2-C 客户端/分流协同】
+          │                                      不触碰机场凭据；生成标准中转/分流客户端配置模板
+          │
+          └─► 用户目标 = 3. 指定 IP / 住宅出口
+                 ├─► 已有住宅代理 (SOCKS5 / HTTP / WireGuard / WARP) ──► 【S3-A 住宅分流出口】
+                 │     WindRush 负责入口直连/中转加速 + 独立 Outbound 指向住宅代理；
+                 │     默认按需分流（AI/流媒体/风控域名走住宅，其余直连，避免住宅带宽慢/贵拖垮全局），支持切换全局
+                 └─► 多跳链式落地 (入口 -> 中转 -> 住宅 VPS) ──► 【S3-B 链式出口】
+                       复用 SS2022+h2mux 加速段 + 末端指向住宅 VPS
+```
+
+---
+
+## 四、无损接入方式选型：并行加速层 vs 修改原配置
+
+### 4.1 明确结论
+**强制默认采用「无损分层并行架构（L0 底座 + L1 并行端口 + L2 回环/独立出站）」，严禁自动修改用户已有节点配置文件。**
+
+### 4.2 对比决策依据
+| 维度 | 方案 A：并行加速层 + 无损回环（**采用**） | 方案 B：直接改写原配置（**否决**） |
+| :--- | :--- | :--- |
+| **安全性** | 原进程、原端口、原配置 SHA256 零变动，0 失联风险 | JSON5 注释/YAML 缩进/3x-ui SQLite 极易写坏导致断连 |
+| **面板兼容** | 与 3x-ui / s-ui / Marzban 100% 共存，面板重启不冲突 | 面板重载直接覆盖修改，行为不可控 |
+| **零凭据红线** | 完全不需要读原节点密码/私钥 | 必须读写原配置，触碰凭据外泄红线 |
+| **回滚成本** | `windrush rollback` 停独立服务 + 删 sysctl，秒级无痕 | 依赖备份恢复，一旦并发修改极易脏回滚 |
+
+### 4.3 三级无损接入实现细节
+1. **L0 内核与套接字底座（适用 100% 已有节点）**：独立写入 `/etc/sysctl.d/99-windrush.conf` 与网卡 `tc qdisc`，原节点无需重启即可享受 BBR/队列/缓冲收益（已有长连接新建后生效）。
+2. **L1 并行 Sidecar 加速层（适用直连升级 / 协议补齐）**：独立二进制目录 `/opt/windrush/`、独立配置 `/etc/windrush/`（`chmod 600`）、独立 `systemd` 服务 `windrush-*.service`；自动避让 `occupied_ports`，原节点继续在线作为逃生通道。
+3. **L2 回环串接（仅高级按需）**：若用户明确希望“复用已有落地节点的本地入站”，WindRush 通过 `127.0.0.1:<local_port>` 转发；若原节点未暴露本地回环，**绝不强改原配置**，改为输出一段 Copy-Paste 手动配置片段供用户自行决定。
+
+---
+
+## 五、直连加速强化项（诚实边界，不吹牛）
+
+### 5.1 诚实边界声明（必须写入 CLI 与 README）
+- **做不到的事**：不能突破光速（物理 RTT 不可缩减）、不能绕过运营商跨境骨干网物理阻断或极端 100% 丢包、不能把 10Mbps 限速机变成 1Gbps。
+- **能做到的事**：消除默认内核参数导致的 TCP 慢启动塌方与缓冲膨胀（Bufferbloat）、用 QUIC/Hy2 抵御晚高峰 3%~15% 丢包、减少二次加密与握手 RTT 损耗、规避劣质 IPv6 路由与 DNS 拖累。
+
+### 5.2 五项直连硬核优化
+1. **BDP 自适应内核调优（告别一刀切写死大缓冲）**：
+   - 根据探测到的 `RAM` 与 204 探针基线 `RTT`，动态计算 `rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` 上限（小内存 512MB 机防 OOM，大带宽长肥管道吃满 BDP）。
+   - 组合：`fq` + `bbr` + `tcp_slow_start_after_idle=0` + `tcp_mtu_probing=1` + `tcp_fastopen=3` + `net.core.netdev_max_backlog` 适配。
+2. **双栈互补协议策略（TCP 稳态 + UDP 弱网）**：
+   - **主栈 VLESS + Reality (Vision)**：免域名证书、零二次加密损耗，适合日常稳定高吞吐。
+   - **弱网栈 Hysteria2**：专项开启 8MB~16MB UDP 接收/发送缓冲 + 拥塞控制适配（可选端口跳跃），专治晚高峰跨网丢包 TCP 断崖降速。
+   - 支持单机一键双开（不同协议/端口），生成的客户端配置内置 URLTest/204 自动优选。
+3. **IPv4 / IPv6 质量探测与显式选路**：
+   - 探测双栈连通性与 204 延迟，支持 `prefer_ipv4` / `prefer_ipv6` / `ipv4_only`，杜绝 VPS 启用劣质 IPv6 出口导致访问变慢。
+4. **服务端 DNS 与首包延迟优化**：
+   - 避免宿主机慢速递归 DNS 拖累首包；在直连内核中配置低延迟并行/缓存 DNS 策略，关闭非必要深度流量嗅探开销。
+5. **Before / After 204 探针量化闭环**：
+   - 改动前跑一次基线 204 探针（记录连接耗时、TTFB、5 次抖动 P95、失败率），改动后再跑一次并输出对比表；若某项改动无正收益甚至劣化，诚实提示并给出回退命令。
+
+---
+
+## 六、代码改动清单（模块与核心函数）
+
+> **对齐说明**：以下按职责拆分为清晰模块；**agy** 启动开发第一步为扫描仓库现存文件，将下表映射到现有目录结构并增量合入。
+
+| 模块/建议路径 | 变更类型 | 核心函数 / 职责 |
+| :--- | :--- | :--- |
+| `detector/process.py` (或 `.sh/.go`) | 新增 | `probe_processes()`, `probe_systemd_units()`, `probe_docker_ports()`：识别节点引擎与面板，剥离命令行敏感参数 |
+| `detector/socket.py` | 新增 | `probe_occupied_ports()`：解析 `ss -tulnp` 生成 `tcp/udp` 端口占用表 |
+| `detector/config_meta.py` | 新增 | `parse_config_metadata_safe(path, engine)`：白名单抽取协议/端口/传输/安全字段，**显式黑名单丢弃所有凭据字段** |
+| `detector/host.py` | 新增 | `probe_kernel_and_network()`, `detect_environment()`：汇总输出脱敏 `EnvironmentProfile` |
+| `planner/decision.py` | 新增 | `classify_scenario(profile, user_goal)`, `recommend_strategy(profile)`, `resolve_port_conflicts(occupied)` |
+| `accel/kernel/bdp.py` | 强化 | `compute_bdp_sysctl(ram_mb, rtt_ms)`, `apply_sysctl_profile()`, `apply_qdisc_fq()`, `rollback_sysctl()`（保留原参数快照） |
+| `accel/direct/stack.py` | 强化 | `setup_reality_direct()`, `setup_hy2_direct()`, `setup_dual_stack_direct()`, `configure_ip_and_dns_pref()` |
+| `accel/relay/engine.py` | 保持/微调 | 维持现有 `SS2022 + h2mux` 主路径不变；锁死 `experimental_v2_egress = False` 默认值；新增 `attach_loopback_upstream()` |
+| `accel/egress/residential.py` | 新增 | `configure_residential_outbound(type, endpoint, cred_ref)`, `build_egress_routing_rules(mode="split\|global")`（凭据落盘 `0600`，不进日志） |
+| `accel/router/gateway.py` | 新增 | `apply_router_tuning()`, `export_router_configs()`（软路由无公网服务模式） |
+| `clients/generator.py` | 扩展 | `generate_client_configs(plan)`：新增双栈自动选路、住宅分流规则集、软路由（OpenClash/PassWall/Mihomo/sing-box）模板 |
+| `probe/probe204.py` | 强化 | `run_baseline_probe()`, `run_post_probe()`, `render_before_after_table()` |
+| `cli/main.py` | 扩展 | 保留 v2.0.1 全参数；新增默认自适应向导、`--detect-only`、`--mode direct\|relay\|egress\|kernel-only\|router`、`--no-touch-existing`（默认 true）、`--rollback` |
+
+---
+
+## 七、测试矩阵扩展（151 项 -> ~215 项）
+
+**硬性原则**：现有 **151 项测试 100% 保留作为回归基线**，新增以下 6 组约 **64 项**自动化用例（由 **agy** 编写测试脚本，**Muse** 在多环境执行验证）：
+
+1. **探测引擎 Mock 矩阵（18 项）**：
+   - 单引擎识别：Xray (VLESS+Reality / VMess+WS)、sing-box (Hy2 / SS2022 / Trojan)、ss-rust、Hysteria2 独立进程。
+   - 复杂环境：3x-ui / s-ui / Marzban 面板标记、Docker 端口映射、多节点共存、损坏/非标 JSON 容错、无权限文件优雅降级、OpenVZ/LXC 受限容器识别、OpenWrt/软路由识别。
+2. **安全与零凭据泄漏审计（8 项）**：
+   - 构造含高仿真 UUID / 密码 / Reality PrivateKey / ShortId / 住宅代理账密的 Fixture，运行全流程后扫描：`stdout`、`stderr`、`EnvironmentProfile`、日志文件、诊断导出包，断言 **0 命中敏感字面量**；校验 WindRush 自身配置权限严格为 `600`。
+3. **无损接入与零中断回滚测试（10 项）**：
+   - 在已有节点运行状态下执行安装、并行双栈、升级、回滚；断言：**原节点配置文件 SHA256 前后完全一致**、原进程 PID 未重启、原端口连通性测试 0 丢包、回滚后 `/etc/sysctl.d/99-windrush.conf` 与 `windrush-*` 服务完全清理。
+4. **场景决策树与端口避让测试（12 项）**：
+   - 覆盖 S1-A/B/C、S2-A/B/C、S3-A/B、软路由 R 全分支推荐结果；443/8443/预设端口被占用时的自动避让逻辑。
+5. **直连强化与实测纠偏回归（10 项）**：
+   - BDP 参数计算边界（512MB / 1GB / 4GB / 16GB × 低/高 RTT）；Hy2 UDP 缓冲写入校验；IPv4/IPv6 选路配置校验；**明确断言 `v2 实验出口` 默认关闭**；204 探针 Before/After 报告渲染。
+6. **全客户端配置合法性校验（6 项）**：
+   - 对新生成的直连双栈、住宅分流、软路由配置跑对应内核 `check`/schema 校验（sing-box / Mihomo / Xray / Clash）。
+
+---
+
+## 八、README 重构结构（简洁、场景化、诚实）
+
+```markdown
+# WindRush v3.0.0 — 全场景无损网络加速引擎
+
+## 1. 一句话定位与诚实边界
+- 适用谁：直连 VPS（默认主推） / 已有节点无损提速 / 双机中转 / 住宅 IP 分流 / 软路由
+- 诚实边界表（明确写出“能优化什么”与“物理/网络不可突破的上限”）
+
+## 2. 30 秒对号入座（场景速查表）
+| 你的现状 | 推荐模式 | 是否改动原节点 | 一键命令 |
+| :--- | :--- | :--- | :--- |
+| 空白 VPS 想直连提速 | 直连加速 (Reality + 可选 Hy2) | N/A | `...` |
+| 已有 3x-ui / Xray / sing-box 节点 | 无损底座 / 并行加速层 | 绝不改动 | `...` |
+| 国内/近端入口 + 海外落地 | 中转提速 (SS2022 + h2mux) | 绝不改动 | `...` |
+| 有住宅代理需解锁 AI/流媒体 | 住宅分流出口 | 绝不改动 | `...` |
+| OpenWrt / Linux 软路由 | 软路由优化 + 客户端导出 | 仅调内核 | `...` |
+
+## 3. 安全与隐私承诺
+- 探测引擎只读不写、白名单解析、绝不读取或记录任何既有节点密码/私钥/UUID。
+
+## 4. 进阶用法
+- `--detect-only` 只体检不修改
+- 直连双栈（Reality + Hy2）与 204 探针实测对比
+- 住宅出口分流规则自定义
+- 说明：v2 实验出口经中转实测慢于原加速层，默认关闭（仅保留实验开关）
+
+## 5. 一键回滚与排障
+- `windrush rollback` 完整恢复流程 + 常见 FAQ（OpenVZ 限制、防火墙放行、端口冲突）
+```
+
+---
+
+## 九、指挥决策、执行步骤、验收标准与回滚预案
+
+### 9.1 角色分工
+- **agy（设计与编码）**：仓库目录映射、探测引擎、决策树、直连强化、住宅出口、客户端扩展、单测与 Mock 用例编写、README 重写。
+- **Muse（测试与发版）**：在真实多场景 VPS（干净机、已有 3x-ui/Xray/sing-box 机、中转双机、住宅 SOCKS5 出口机、受限容器）跑全量测试矩阵、204 实测基准对比、验证零泄漏与无损回滚、打 tag 发版（不发博客/Threads）。
+
+### 9.2 执行步骤（5 个里程碑）
+1. **M0 盘点与对齐（agy）**：核对现有 v2.0.1 仓库文件与 151 项测试入口，输出最终文件映射表。
+2. **M1 探测引擎与安全红线（agy -> Muse 审验）**：落地只读探测 + 白名单解析 + `--detect-only` + 零泄漏审计用例。
+3. **M2 直连强化与无损并行架构（agy）**：落地 BDP 自适应 sysctl、Reality/Hy2 双栈直连、204 前后对比探针、决策树与端口避让。
+4. **M3 中转兼容、住宅出口与软路由（agy）**：锁定原中转加速层（v2 实验出口默认关）、落地住宅分流/全局出口与软路由配置导出、更新 README。
+5. **M4 全矩阵验收与发版（Muse）**：跑通 151 回归 + 64 新增用例，真实机实测无劣化后发布 `v3.0.0`。
+
+### 9.3 验收门槛（Go / No-Go 红线）
+- **安全红线**：零凭据泄漏审计 8/8 通过；凭据文件权限 100% 为 `600`。
+- **无损红线**：已有节点测试机上，安装/升级/卸载全过程原配置 SHA256 零变化、原服务零重启。
+- **回归红线**：原有 151 项测试 + 新增 ~64 项测试 100% 通过；`v2 实验出口` 默认关闭。
+- **性能实测**：直连加速与中转模式在 Muse 实测环境下均有 204 探针量化记录，无虚标、无回退劣化。
+
+### 9.4 回滚预案
+- **单机用户级回滚（秒级）**：内置 `windrush rollback`：
+  1. 停止并禁用所有 `windrush-*.service` 并行服务；
+  2. 移除 `/etc/sysctl.d/99-windrush.conf` 并恢复安装前保存的 sysctl/qdisc 快照，执行 `sysctl --system`；
+  3. 清理 WindRush 自建配置与防火墙规则，**全程不触碰任何非 WindRush 进程与文件**。
+- **版本发布级回滚（Muse 执行）**：若 `v3.0.0` 发版后出现未覆盖环境的大面积兼容问题，立即将 `latest` 标签与一键安装脚本默认版本切回 `v2.0.1`，在 Release Notes 诚实说明原因并开启热修复分支。

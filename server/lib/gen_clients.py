@@ -172,8 +172,6 @@ var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
 var CLIENT_MUX = {"true" if meta["client_mux"] else "false"}; // 高丢包关 mux: install --client-mux off
-var KEEPWARM_INTERVAL = 45; // 隧道保温秒数（隐藏组探风驰节点保 h2mux 温、防闲置冷启动）；0=关，蜂窝省电可关
-var KEEPWARM_ALL = false; // true=保温全部风驰节点（流量/连接数随节点数线性放大）；默认只保温首个
 var NODES = [
 {nodes_js}
 ];
@@ -190,7 +188,7 @@ var EXTRA = {extra_js};
   config["proxy-groups"] = config["proxy-groups"] || [];
   var original = config.proxies.filter(function (p) {{ return names.indexOf(p.name) === -1; }});
   var nodes = NODES.map(function (n) {{
-    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
+    var p = {{ name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: UDP, smux: CLIENT_MUX ? {{ enabled: true, protocol: "h2mux", "max-streams": 4, padding: false, "only-tcp": true }} : {{ enabled: false }} }};
     if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
     return p;
   }});
@@ -241,7 +239,7 @@ var EXTRA = {extra_js};
   var groups = [mainGroup];
   if (MODE === "relay") {{
     var frontGroup = {{ name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) }};
-    var autoGroup = {{ name: "⚡ 自动", type: "url-test", url: PROBE_URL, interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames }};
+    var autoGroup = {{ name: "⚡ 自动", type: "url-test", url: PROBE_URL, interval: 300, tolerance: 100, timeout: 3000, "max-failed-times": 2, lazy: true, hidden: true, proxies: poolNames }};
     if (providerNames.length) {{
       frontGroup.use = providerNames; frontGroup["exclude-filter"] = excludeFilter;
       autoGroup.use = providerNames; autoGroup["exclude-filter"] = excludeFilter;
@@ -249,13 +247,6 @@ var EXTRA = {extra_js};
     }}
     groups.push(frontGroup);
     groups.push(autoGroup);
-  }}
-  // 隧道保温（v3.5.0，agy 设计）：隐藏 url-test 穿过风驰节点探公网 204，保 h2mux 温、
-  // 防机场中转/NAT 闲置回收后首包冷启动；lazy:false 是关键（隐藏组无规则命中，
-  // lazy:true 永不测速等于没加）。不被任何规则/可见组引用，探活失败不阻断 select 主组。
-  if (KEEPWARM_INTERVAL > 0 && NODES.length > 0) {{
-    var kwNames = KEEPWARM_ALL ? NODES.map(function (n) {{ return n.name; }}) : [NODES[0].name];
-    groups.push({{ name: "WindRush-KeepWarm", type: "url-test", url: "http://www.gstatic.com/generate_204", interval: KEEPWARM_INTERVAL, tolerance: 150, timeout: 5000, lazy: false, hidden: true, proxies: kwNames }});
   }}
   // 订阅原分组移除：直连组->DIRECT、拦截组->REJECT、其余->主组，避免国内绕海外/广告走住宅
   var groupMap = {{}};
@@ -332,6 +323,10 @@ var EXTRA = {extra_js};
     return parts.join(",");
   }}
   if (config.rules) config.rules = config.rules.map(fixRule);
+  // QUIC 黑洞治本：机场 UDP 不可靠，拒绝 UDP443 强制 0ms 回退 TCP/H2，消除 0.3-3s 回退卡顿
+  var quicRule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT";
+  config.rules = config.rules || [];
+  if (config.rules.indexOf(quicRule) === -1) config.rules.unshift(quicRule);
   if (config["sub-rules"]) {{
     for (var key in config["sub-rules"]) {{
       if (config["sub-rules"][key]) config["sub-rules"][key] = config["sub-rules"][key].map(fixRule);
@@ -355,7 +350,7 @@ def render_mihomo_yaml(meta):
         lines.append(f"    password: {json.dumps(n['password'])}")
         lines.append(f"    udp: {udp_s}")
         if meta["client_mux"]:
-            lines.append("    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }")
+            lines.append("    smux: { enabled: true, protocol: h2mux, max-streams: 4, padding: false, only-tcp: true }")
         else:
             lines.append("    smux: { enabled: false }  # 高丢包关 mux（--client-mux off），避免队头阻塞")
         if meta["mode"] == "relay":
@@ -420,8 +415,11 @@ def render_mihomo_yaml(meta):
             '  - name: "⚡ 自动"',
             "    type: url-test",
             f"    url: {json.dumps(probe_url(meta))}",
-            "    interval: 180",
-            "    tolerance: 40",
+            "    interval: 300",
+            "    tolerance: 100",
+            "    timeout: 3000",
+            "    max-failed-times: 2",
+            "    lazy: true",
             "    hidden: true",
             "    proxies: []  # 填入你的前置中转节点名，或改用 use: [provider]",
         ]
@@ -430,22 +428,13 @@ def render_mihomo_yaml(meta):
             f'  - name: "{auto_name}"',
             "    type: url-test",
             '    url: "https://www.gstatic.com/generate_204"',
-            "    interval: 180",
-            "    tolerance: 40",
+            "    interval: 300",
+            "    tolerance: 100",
+            "    timeout: 3000",
+            "    max-failed-times: 2",
+            "    lazy: true",
             "    hidden: true",
             f"    proxies: [{names}]",
-        ]
-    if meta["nodes"]:
-        groups += [
-            '  - name: "WindRush-KeepWarm"  # v3.5.0 隧道保温隐藏组，删此组即关（蜂窝省电）',
-            "    type: url-test",
-            '    url: "http://www.gstatic.com/generate_204"',
-            "    interval: 45",
-            "    tolerance: 150",
-            "    timeout: 5000",
-            "    lazy: false",
-            "    hidden: true",
-            f"    proxies: [{json.dumps(meta['nodes'][0]['name'], ensure_ascii=False)}]",
         ]
     lines += ["proxy-groups:"] + groups
     if meta["srs_routing"]:
@@ -478,7 +467,7 @@ def render_singbox_client(meta):
         }
         if meta["client_mux"]:
             ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                               "max_connections": 4, "min_streams": 1, "padding": False}
+                               "max_streams": 4, "padding": False}
         if not meta["udp"]:
             ob["network"] = "tcp"
         if meta["mode"] == "relay":

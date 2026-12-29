@@ -1,0 +1,193 @@
+以下为 **Top 3 创造性提速落地** 的直接可执行设计，基于现网 [flclash-override-final.js](file:///home/hatch/workspace/your_files/clash-scripts/flclash-override-final.js) 与仓库 [latency-accel](file:///home/hatch/workspace/latency-accel)（当前 `v3.1.0`）制定。**零改动服务端、零改动 16 个节点的端口与密码。**
+
+---
+
+## 一、核心决策
+
+| 提速项 | 落地策略 | 关键决策理由 |
+| :--- | :--- | :--- |
+| **1. 分层分流 + 住宅静态剥离** | `config.rules` **顶部前置注入 4 段精确规则**（锁区 > 大流 > 静态剥离 > 亚太直出），不动订阅原有规则 | 锁区置顶防任何香港直出泄漏；静态剥离独立成 `select` 组，遇超严风控 1 秒切回 `🏠 住宅出口`；`🇭🇰 前置·香港优选` 探针改测 `cp.cloudflare.com/generate_204`（测真实香港直出 RTT 而非绕美西 RTT） |
+| **2. 大小流物理隔离** | 同 9080 端口建**无 `smux` 独立节点副本** `[大流] 落地主线`；小流交互节点 `[加速] 落地主线` 调优 `smux` 裂变阈值 | mihomo 中每个独立 `name` 维护独立 TCP/smux 池；大流关 `smux` 独占原生 TCP+BBR，彻底避免挤爆小流 h2mux 队列 |
+| **3. 双线错峰竞速（诚实近似）** | **前置层 `fallback` 秒切 + 落地层短周期 `url-test` 双副本（`lazy: false` 温热保活）**；**绝不用 `load-balance`** | mihomo 无原生 per-dial Hedged Request（`tcp-concurrent` 仅同节点多 IP 生效）。`load-balance` 会把半数流量打到慢线拉差 P50；`fallback` 保 P50 下限 + 45s `url-test` 治晚高峰分钟级拥塞；若实测 P95 改善 `<5%`，再上 Phase 2 本地 Go 40ms 错峰竞速器 |
+
+---
+
+## 二、覆写脚本具体改法（[flclash-override-final.js](file:///home/hatch/workspace/your_files/clash-scripts/flclash-override-final.js)）
+
+### 2.1 节点副本命名与 `smux` 参数（原 16 节点端口密码 0 改动）
+
+在原有 16 个节点基础上，仅对 **9080 落地节点**增加 **2 个同端口同密码副本**（总计 18 节点，9081-9087 住宅与 8080-8087 兜底全部保持原样）：
+
+| 节点名 | 端口/密码 | `dialer-proxy` | `smux` 参数 | 用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| `[加速] 落地主线`（原名保留） | 9080 / 原密码 | `🔗 前置中转` | `{ enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 2, padding: false, "only-tcp": true }` | **小流交互主力**：`max-connections` 4→6、`min-streams` 4→2，每满 2 流即裂变新 TCP，队头阻塞影响摊薄至 1/6 |
+| `[竞速备] 落地主线`（新增） | 9080 / 原密码 | `⚡ 前置·副线优选` | 同上（6 / 2 / `padding: false` / `only-tcp: true`） | **双线温热副线**：走独立副线前置池，供落地双线优选切换 |
+| `[大流] 落地主线`（新增） | 9080 / 原密码 | `🔗 前置中转` | `{ enabled: false }` | **大流吞吐隔离**：关闭 `smux`，视频/大文件独占原生 TCP+BBR，不抢小流队列 |
+
+> **关键避坑**：mihomo/sing-mux 中 `max-connections` 与 `max-streams` **互斥**，严禁同时填写；本设计只用 `max-connections: 6` + `min-streams: 2`。
+
+### 2.2 分组拓扑设计（清晰不乱：6 个日常组 + 6 个底层调度组）
+
+```text
+[日常操作区（顶部展示）]
+├── 🚀 主力出口      (select)  -> [🏎️ 落地·双线优选, [加速] 落地主线, 🏠 住宅出口, 🛡️ 原版兜底, 🔗 前置中转, DIRECT]
+├── 🔒 锁区直达      (select)  -> [🚀 主力出口, [加速] 落地主线, 🏠 住宅出口]        # 绝对不含香港直出
+├── ⚡ 亚太直出      (select)  -> [🇭🇰 前置·香港优选, 🚀 主力出口, DIRECT]            # 非锁区站 50ms 直出
+├── 🧩 静态剥离      (select)  -> [🇭🇰 前置·香港优选, [加速] 落地主线, 🚀 主力出口, 🏠 住宅出口]  # 遇严风控一键切回住宅
+├── 📦 大流通道      (select)  -> [[大流] 落地主线, 🇭🇰 前置·香港优选, 🚀 主力出口, DIRECT]
+├── 🏠 住宅出口      (select)  -> [9081-9087 住宅..., 🛡️ 原版兜底]                     # 原样保留
+└── 🛡️ 原版兜底      (select)  -> [8080-8087 原版...]                                  # 原样保留
+
+[底层自动调度区（可加 hidden: true 折叠，或保留可见方便观察延迟）]
+├── 🏎️ 落地·双线优选  (url-test) -> [[加速] 落地主线, [竞速备] 落地主线]
+│      url: http://cp.cloudflare.com/generate_204, interval: 45, tolerance: 25, timeout: 2500, lazy: false
+├── 🔗 前置中转      (select)   -> [🛡️ 前置·双线热备, ⚡ 前置·主力优选, ⚡ 前置·副线优选, 🇭🇰 前置·香港优选, ...transitNames]
+├── 🛡️ 前置·双线热备  (fallback) -> [⚡ 前置·主力优选, ⚡ 前置·副线优选]
+│      url: http://96.44.157.189:18080/generate_204, interval: 30, timeout: 2000, lazy: false
+├── ⚡ 前置·主力优选  (url-test) -> poolA
+│      url: http://96.44.157.189:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
+├── ⚡ 前置·副线优选  (url-test) -> poolB
+│      url: http://96.44.157.189:18080/generate_204, interval: 60, tolerance: 30, timeout: 3000, lazy: false
+└── 🇭🇰 前置·香港优选  (url-test) -> hkNames
+       url: http://cp.cloudflare.com/generate_204, interval: 120, tolerance: 40, timeout: 4000, lazy: true
+```
+
+- **订阅原组兼容**：保持现网逻辑，仅向非 `ours` 的订阅原组顶部插入 `"🚀 主力出口"`；同步把所有新增组名加入 `ours` 清理字典保证多次覆写幂等。
+
+### 2.3 双池自动拆分逻辑（池 A / 池 B 异构防同点故障）
+
+在脚本过滤掉机场信息节点（`剩余|到期|官网|套餐|流量|重置|群`）后，自动拆分 `poolA` 与 `poolB`：
+1. **优先按地区/线路异构拆**：
+   - `poolA` = 香港节点（`/香港|HK|Hong/i`）
+   - `poolB` = 非香港亚太中转节点（`/日本|JP|东京|大阪|新加坡|SG|狮城|台湾|TW|韩国|KR/i`），若为空则取全部非香港节点。
+2. **单地区兜底拆**：若 `poolA` 或 `poolB` 任一为空（例如订阅全是香港节点），按奇偶索引拆分（偶数进 `poolA`，奇数进 `poolB`），保证双池永远非空且不重叠。
+3. **诚实边界**：此方案解决**晚高峰单入口持续拥塞/断流（秒~分钟级）**，无法消除单 TCP 包的偶发瞬时微抖动；若晚高峰 A/B 实测 P95 改善 `<5%`，则启用本地 Go `hedged-dial`（127.0.0.1:10888）替换 `dialer-proxy`。
+
+### 2.4 规则注入方式与严格优先级
+
+在 `main(config)` 末尾对 `config.rules` 做**幂等前置注入**（不碰订阅原有规则与底部 `MATCH`）：
+
+```javascript
+var top3Targets = { "🔒 锁区直达": 1, "📦 大流通道": 1, "🧩 静态剥离": 1, "⚡ 亚太直出": 1 };
+if (!config.rules) { config.rules = []; }
+// 幂等去重：剔除上一次注入的 Top3 规则
+var baseRules = [];
+for (i = 0; i < config.rules.length; i++) {
+  var parts = String(config.rules[i]).split(",");
+  var target = parts.length >= 3 ? parts[2].trim() : "";
+  if (!top3Targets[target]) { baseRules.push(config.rules[i]); }
+}
+// 严格顺序：1.锁区(最高优) -> 2.大流 -> 3.静态剥离 -> 4.亚太直出 -> 5.订阅原规则
+config.rules = lockRules.concat(bulkRules, staticRules, directRules, baseRules);
+```
+
+> **重要**：前置规则中**绝不注入 `MATCH` 或 `GEOIP`**，确保国内直连/局域网规则零误伤。
+
+### 2.5 四大域名清单（可直接写入脚本数组）
+
+#### ① `lockRules` → `🔒 锁区直达`（最高优先级，绝不走香港直出）
+```javascript
+var LOCK_DOMAINS = [
+  // OpenAI / ChatGPT
+  "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "auth0.openai.com",
+  // Anthropic / Claude
+  "anthropic.com", "claude.ai", "claudeusercontent.com",
+  // Google AI (必须在 Google 亚太直出之前拦截!)
+  "gemini.google.com", "aistudio.google.com", "makersuite.google.com",
+  "generativelanguage.googleapis.com", "bard.google.com", "notebooklm.google.com",
+  "deepmind.com", "deepmind.google", "labs.google", "aisandbox-pa.googleapis.com",
+  // 其他锁区 AI / 服务
+  "perplexity.ai", "copilot.microsoft.com", "sydney.bing.com", "x.ai", "grok.com",
+  "poe.com", "cursor.sh", "cursor.com", "api2.cursor.sh", "meta.ai",
+  // 常见锁区流媒体（仅主站/API；视频流按需走大流通道，大流默认也是落地主线）
+  "netflix.com", "disneyplus.com", "hulu.com", "hbomax.com", "max.com", "tiktok.com", "spotify.com"
+];
+// 全部生成 "DOMAIN-SUFFIX," + d + ",🔒 锁区直达"
+```
+
+#### ② `bulkRules` → `📦 大流通道`（物理隔离无 smux，默认 `[大流] 落地主线`）
+```javascript
+var BULK_DOMAINS = [
+  // 视频流媒体 CDN
+  "googlevideo.com", "nflxvideo.net", "ttvnw.net", "jtvnw.net", "vimeo-cdn.com", "vimeocdn.com",
+  // 大文件 / 软件包 / 镜像对象存储
+  "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+  "codeload.github.com", "github-releases.githubusercontent.com",
+  "production.cloudflare.docker.com", "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+  "files.pythonhosted.org", "registry.npmjs.org",
+  // 游戏 / 系统更新大包
+  "steamcontent.com", "steamstatic.com", "dl.google.com", "edgedl.me.gvt1.com",
+  "updates.cdn-apple.com", "swcdn.apple.com"
+];
+// 全部生成 "DOMAIN-SUFFIX," + d + ",📦 大流通道"
+```
+
+#### ③ `staticRules` → `🧩 静态剥离`（纯无状态静态资源，住宅主域不受影响）
+```javascript
+var STATIC_DOMAINS = [
+  // 字体与公共 JS/CSS CDN（无鉴权、无风控绑定）
+  "fonts.googleapis.com", "fonts.gstatic.com",
+  "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "ajax.googleapis.com",
+  "code.jquery.com", "maxcdn.bootstrapcdn.com", "cdn.bootcdn.net",
+  // 社交/内容站纯图片与静态媒体子域（主域仍走住宅或原组）
+  "pbs.twimg.com", "abs.twimg.com", "video.twimg.com",
+  "ytimg.com", "i.ytimg.com", "ggpht.com",
+  "redditstatic.com", "redditmedia.com", "i.redd.it", "preview.redd.it",
+  "gravatar.com", "wp.com", "s.w.org", "githubassets.com", "avatars.githubusercontent.com",
+  "cdn.discordapp.com", "media.discordapp.net", "miro.medium.com", "cdn-images-1.medium.com"
+];
+// 全部生成 "DOMAIN-SUFFIX," + d + ",🧩 静态剥离"
+```
+
+> **风控红线（严禁加入 `STATIC_DOMAINS`）**：
+> - 绝不加整个 `gstatic.com`（只允许 `fonts.gstatic.com`，避免把 `www.gstatic.com/recaptcha` 剥离导致验证码死循环）；
+> - 绝不加 `challenges.cloudflare.com`、`hcaptcha.com`、`recaptcha.net`、`arkoselabs.com`、`funcaptcha.com`、`datadome.co`、`perimeterx.net`；
+> - 绝不加 `stripe.com`、`paypalobjects.com`、`accounts.google.com`、`auth0.com`、`okta.com`、`appleid.apple.com` 及任何站点主域。
+
+#### ④ `directRules` → `⚡ 亚太直出`（非锁区全球站香港直出）
+```javascript
+var DIRECT_APAC_DOMAINS = [
+  // 开发与文档（高并发小包，香港直出 0.21s -> 0.05s）
+  "github.com", "api.github.com", "raw.githubusercontent.com", "gist.github.com",
+  "stackoverflow.com", "stackexchange.com", "sstatic.net",
+  "wikipedia.org", "wikimedia.org", "npmjs.com", "pypi.org",
+  "developer.mozilla.org", "docs.github.com", "developers.cloudflare.com",
+  // 非锁区 Google 基础服务（Gemini/AI Studio 已在 ① 截留）
+  "www.google.com", "google.com", "scholar.google.com", "translate.googleapis.com",
+  "docs.google.com", "drive.google.com", "mail.google.com",
+  // 常规技术/社区
+  "news.ycombinator.com", "v2ex.com", "telegram.org", "t.me"
+];
+// 全部生成 "DOMAIN-SUFFIX," + d + ",⚡ 亚太直出"
+```
+
+### 2.6 DNS 乐观缓存补强（可选，零副作用）
+如果订阅未锁死 `dns`，仅补齐不破坏原结构的 2 个低风险键：
+```javascript
+if (config.dns) {
+  config.dns["cache-algorithm"] = "arc"; // mihomo ARC 缓存命中率优于默认 LRU
+}
+```
+
+---
+
+## 三、落地执行步骤
+
+1. **备份现网脚本**：复制 [flclash-override-final.js](file:///home/hatch/workspace/your_files/clash-scripts/flclash-override-final.js) 为 `flclash-override-final.v31.bak.js`。
+2. **编写新版脚本**：按第二节改写 `flclash-override-final.js`（保持 ES5 兼容语法，无可选链/箭头函数依赖，兼容旧版 FlClash/Verge JS 引擎）。
+3. **静态校验**：本地用 `node --check flclash-override-final.js` 验语法，再用一个 mock `config` 对象执行 `main(mockConfig)`，断言：
+   - 节点数 = `18 + 原节点数`，无重名；
+   - `smux` 不存在 `max-connections` 与 `max-streams` 共存；
+   - `config.rules` 中所有 `LOCK_DOMAINS` 索引全部小于 `DIRECT_APAC_DOMAINS` 与 `STATIC_DOMAINS`；
+   - 重复调用 `main(main(mockConfig))` 规则数与组数完全一致（幂等）。
+4. **FlClash 导入实测**：在 FlClash 覆写中替换脚本，刷新配置，检查面板中 6 个核心组 + 规则命中日志（确认 `chatgpt.com`/`claude.ai`/`gemini.google.com` 命中 `🔒 锁区直达`，`github.com` 命中 `⚡ 亚太直出`，`pbs.twimg.com` 命中 `🧩 静态剥离`，`googlevideo.com` 命中 `📦 大流通道`）。
+5. **执行 A/B 验收**（见第四节），全部达标后同步仓库 `v3.2.0`。
+
+---
+
+## 四、A/B 验收标准（改善 ≥ 5% 才算真）
+
+| 验收项 | 测什么（A=原 final 脚本，B=Top3 新脚本） | 达标门槛 | 护栏指标（任一违背即判失败） |
+| :--- | :--- | :--- | :--- |
+| **A1 分层直出** | 对 `github.com` / `api.github.com` / `www.google.com` / `stackoverflow.com` / `wikipedia.org` 交替测 30 轮冷+热 TTFB（P50/P95） | P50 改善 **≥ 5%**（预期降 50%~70%，`~210ms → ~60ms`） | 国内直连站点误走代理数 = **0** |
+| **A2 锁区零泄漏** | 分别访问 OpenAI / Claude / Gemini / Perplexity，查 FlClash 连接日志

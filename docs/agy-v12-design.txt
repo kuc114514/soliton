@@ -1,0 +1,293 @@
+以下为 **WindRush v1.2.0 详细设计方案** 及 **v1.3.0 分期规划**，面向 Muse 直接落地执行。所有设计严格遵守约束：向后兼容 v1.1、零外部依赖（bash + python3 stdlib）、无 root / OpenVZ 降级不破坏、安全零泄露、诚实边界。
+
+---
+
+## 1. v1.2.0 功能取舍与优先级
+
+### P0（v1.2.0 必做）
+1. **远程链式出站 + 多落地**：支持 `--remote-target` / `--remote-targets-file`，支持 `ss2022` 与 `socks5` 两种远端出站，多落地支持 `urltest`（自动测速+故障切换）与 `selector`（固定主选），与 v1.1 本机回环/直连共存。
+2. **`windrush status` 体检命令**：统一检查运行环境、服务与配置语法、监听端口、204 探针、内核参数、出站可达性、文件权限；提供人类可读 + `--json` 输出与标准退出码，严禁泄露任何密码。
+3. **一次性 token 临时订阅扫码（`windrush share`）**：纯 Python3 stdlib 临时 HTTP 服务，256-bit 随机 token、默认 180s 过期、1 次成功 200 GET 用后即焚、不落日志、终端二维码输出（优先 `qrencode`，无则纯 Python fallback）。
+4. **多入口健康检查（`windrush check`）**：按需并发探测多入口（204 探针优先，TCP fallback），支持直接读取 `nodes.json` 或自定义列表，零常驻进程。
+
+### P1（v1.2.0 顺手配套）
+- `nodes.json` 向后兼容升级（新增可选字段 `schema_version: "1.2"`, `chain`, `endpoints`）。
+- `gen_clients.py` 兼容 v1.1 与 v1.2 `nodes.json`：遇到多入口时自动生成带 `url-test` 分组的 Clash/mihomo 与 sing-box 客户端配置。
+- 新增统一 CLI 入口脚本 `server/windrush`（安装到 `/usr/local/bin/windrush` 或用户目录 `~/.local/bin/windrush`），聚合 `status` / `share` / `check` 子命令。
+
+### 明确砍掉 / 推迟
+- **砍掉常驻监控守护进程 / Prometheus exporter / Web 面板**：与零常驻复杂度背道而驰；定时巡检由用户用 `cron` + `windrush status --json` 或外部探针接 204 路径完成。
+- **推迟临时订阅自动 HTTPS（ACME）**：2~3 分钟一次性服务走证书流程过重；改为明确安全边界 + 提供 `--local-only`（配合 `ssh -L`）与可选 `--tls-cert/--tls-key`。
+- **推迟加权负载均衡、GeoIP/GeoSite 路由分流、多协议**：留给 v1.3 / v2.0。
+
+---
+
+## 2. 远程链式出站与多落地设计
+
+### 2.1 CLI 参数形态
+为避免 IPv6 冒号歧义与密码含特殊字符，**主推 URI 规范**，并优先推荐文件输入以防 `ps aux` 暴露密码：
+
+- `--remote-target <uri>`（可重复传多次）
+- `--remote-targets-file <path>`（每行一个 URI，忽略 `#` 注释与空行；文档与警告信息明确推荐此方式）
+- `--outbound-strategy <urltest|selector>`（默认 `urltest`；仅 1 个远端目标时忽略策略直接指向该出站）
+- `--remote-mux <on|off>`（默认 `on`，仅对 `ss2022` 远端生效，保持 WindRush h2mux 特性；`socks5` 忽略）
+- `--urltest-url <url>`（默认 `http://www.gstatic.com/generate_204`）
+- `--keep-local-direct`（布尔开关，默认关闭；开启后保留本机直连节点，详情见 2.3）
+
+**URI 格式规范**：
+- SS2022：`ss2022://<method>:<password>@<host>:<port>[#<tag>]`
+  - IPv6 用方括号：`ss2022://2022-blake3-aes-128-gcm:BASE64PWD@[2001:db8::1]:443#jp-1`
+- SOCKS5：`socks5://[user:pass@]<host>:<port>[#<tag>]`
+- 向后兼容简写（仅 IPv4）：`host:port:ss2022:password`（默认 `method=2022-blake3-aes-128-gcm`）；检测到多冒号歧义时直接报错并提示使用 URI。
+- `tag` 缺省按序命名为 `remote-1`, `remote-2`, ...；自定义 tag 校验正则 `^[a-zA-Z0-9_-]{1,32}$`，禁止与保留字 `direct`/`block`/`remote-auto`/`remote-select` 冲突。
+
+### 2.2 sing-box Outbound 与 Route 生成
+模块位置：扩展 `server/lib/singbox.sh`（解析与 JSON 生成建议用内嵌 `python3` stdlib 完成，避免 bash `jq` 依赖与字符串转义 bug）。
+
+**生成示例（2 个远端落地 + `urltest`）**：
+```json
+{
+  "outbounds": [
+    {
+      "type": "urltest",
+      "tag": "remote-auto",
+      "outbounds": ["remote-1", "remote-2"],
+      "url": "http://www.gstatic.com/generate_204",
+      "interval": "3m",
+      "tolerance": 50,
+      "interrupt_exist_connections": false
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "remote-1",
+      "server": "1.2.3.4",
+      "server_port": 443,
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "<pwd>",
+      "multiplex": {
+        "enabled": true,
+        "protocol": "h2mux",
+        "max_connections": 4,
+        "min_streams": 4
+      }
+    },
+    {
+      "type": "socks",
+      "tag": "remote-2",
+      "server": "5.6.7.8",
+      "server_port": 1080,
+      "version": "5"
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      { "ip_is_private": true, "outbound": "direct" },
+      { "ip_cidr": ["1.2.3.4/32", "5.6.7.8/32"], "outbound": "direct" }
+    ],
+    "final": "remote-auto"
+  }
+}
+```
+> 注：若远端 `server` 为域名，则改为 `domain: ["example.com"]` 走 `direct`，防止链式解析死循环。`selector` 策略仅将聚合组 `type` 改为 `"selector"`, `tag: "remote-select"`, `default: "remote-1"`（不默认暴露外网 Clash API）。
+
+### 2.3 与现有回环/直连模式共存
+- **无 `--remote-target`**：100% 保持 v1.1 行为（`relay` 本机回环、`direct` 直连、`kernel-only` 仅调内核），配置结构零破坏。
+- **有 `--remote-target` + `mode=relay`**：入站（SS2022 + h2mux）流量由 `route.final` 指向 `remote-auto` / `remote-1`，不再走本机回环落地；本机 `direct` 仅作防环路/私有地址兜底；204 探针路径与端口完全不变。
+- **开启 `--keep-local-direct`**：将 `direct` 也加入 `outbounds` 聚合列表末尾（或允许在 `selector` 中作为备选），但默认不把 `direct` 放进 `urltest`（避免直连延迟最低导致全部流量绕过落地机）。
+
+---
+
+## 3. `windrush status` 体检设计
+
+模块位置：新增 `server/lib/status.sh` + `server/lib/status_probe.py`（JSON 生成与网络探活统一由 Python3 完成）。
+
+### 3.1 检查项清单（7 项，只读无副作用）
+1. **`runtime`**：OS/内核版本、虚拟化（KVM/OpenVZ/LXC/Docker，复用 `detect.sh`）、是否 root、init 类型。
+2. **`service`**：sing-box 进程存活（PID、RSS、uptime）、systemd/service 状态、`sing-box check -c <config>` 配置语法校验。
+3. **`listen`**：解析配置中的入站监听端口（SS2022 端口 + 204 探针端口），通过 `ss -tln`（无 `ss` 时读 `/proc/net/tcp` + `/proc/net/tcp6`）确认处于 LISTEN。
+4. **`probe_204`**：本机请求 204 探针 URL（`http://127.0.0.1:<probe_port><probe_path>`，超时 2s），校验状态码 `204` 与耗时 `rtt_ms`。
+5. **`kernel`**：读取 `net.ipv4.tcp_congestion_control`、`net.core.default_qdisc`、`net.core.rmem_max`、`net.core.wmem_max`。在 OpenVZ / 容器 / 无 root 环境下不可写或未启用时标为 `skip` 或 `degraded`，**绝不判 fail**。
+6. **`outbounds`**：
+   - 从 sing-box 配置白名单提取 `remote-*` 出站的 `tag`、`type`、`server`、`server_port`（**绝不读取 `password`**）。
+   - 对每个远端做 TCP 建连探活（超时 3s），记录 `reachable` 与 `rtt_ms`。
+   - 无远端配置时标注 `mode: "direct"`。
+7. **`security`**：检查配置文件权限（非 `600`/`640` 则 `warn`）、检查是否有残留的 `share_server.py` 临时进程。
+
+### 3.2 健康判定与退出码
+- **`0` (`healthy`)**：`service` OK、`listen` OK、`probe_204` OK（如已配置）、至少 1 个远端落地可达（或直连模式）；允许 `kernel` 为 `skip`/`degraded`（兼容 OpenVZ/无 root）。
+- **`2` (`degraded`)**：核心服务可用，但存在非致命告警（如：多落地中部分不可达但仍有可用落地；非容器有 root 环境下 BBR 未生效；配置文件权限过宽如 `644`）。
+- **`1` (`unhealthy`)**：配置校验失败、服务未运行、核心端口未监听、204 探针失败、或所有远端落地全部不可达。
+- **`64`**：命令行参数错误。
+
+### 3.3 输出形态与脱敏铁律
+- **人类可读（默认）**：分项展示 `[OK]` / `[WARN]` / `[FAIL]` / `[SKIP]`，遵循 `NO_COLOR` 环境变量，末尾汇总一行：
+  `Overall: HEALTHY (exit 0) | mode=relay-chain | remotes=2/2 up`
+- **机器可读（`--json`）**：
+```json
+{
+  "schema_version": "1.2",
+  "timestamp": "2026-12-27T08:00:00Z",
+  "overall": "degraded",
+  "exit_code": 2,
+  "checks": {
+    "runtime": { "status": "ok", "virt": "kvm", "is_root": true, "init": "systemd" },
+    "service": { "status": "ok", "active": true, "pid": 1234, "config_valid": true },
+    "listen": { "status": "ok", "ports": [{"port": 443, "proto": "tcp", "listening": true}] },
+    "probe_204": { "status": "ok", "http_status": 204, "rtt_ms": 1.4 },
+    "kernel": { "status": "ok", "cc": "bbr", "qdisc": "fq" },
+    "outbounds": {
+      "status": "degraded",
+      "strategy": "urltest",
+      "targets": [
+        { "tag": "remote-1", "type": "shadowsocks", "server": "1.2.3.4", "port": 443, "reachable": true, "rtt_ms": 38.2 },
+        { "tag": "remote-2", "type": "socks", "server": "5.6.7.8", "port": 1080, "reachable": false, "error": "timeout" }
+      ]
+    },
+    "security": { "status": "ok", "config_mode": "0600", "stale_share_procs": 0 }
+  }
+}
+```
+- **脱敏铁律**：仅允许白名单字段进入输出对象，代码层禁止读取或传递 `password`/`secret`/`token`/`private_key`。
+
+---
+
+## 4. 一次性订阅扫码（`windrush share`）设计
+
+模块位置：`server/lib/share_server.py` + `server/lib/qr_mini.py`（纯 Python3 stdlib）。
+
+### 4.1 工作流与参数
+```bash
+windrush share [--format clash|singbox|uri] [--ttl 180] [--port 0] [--bind 0.0.0.0|--local-only] [--max-uses 1] [--no-qr]
+```
+1. 调用 `gen_clients.py` 在**内存**中生成目标格式订阅内容（不落临时明文文件到 `/tmp`）。
+2. 生成高熵 token：`secrets.token_urlsafe(32)`（256-bit）。
+3. 启动临时 `ThreadingHTTPServer`，路由仅注册 `/s/<token>`（无目录列表、无根路径提示）。
+4. 终端打印一次性 URL（含公网 IP 或 `--host` 指定域名）+ 二维码 + 倒计时提示，前台阻塞等待（支持 Ctrl+C 立即销毁）。
+5. 收到 1 次匹配 `GET /s/<token>` 且 `200 OK` 写完响应体后，立即标记 token burned、关闭 socket 并退出进程（退出码 0）。
+
+### 4.2 安全细节与边界
+- **Token 校验**：`hmac.compare_digest` 恒定时间比对；不匹配或非 `GET` 一律返回空响应体 `404`，并覆盖 `Server` 响应头为空串。
+- **防爆破自毁**：任意非法路径/错误 token 累计达到 **10 次**，立即自毁退出（退出码 3）。
+- **防客户端预探测误杀**：仅 `GET` 返回 `200` 计入使用次数；`HEAD`/`OPTIONS` 返回 `405` 不消耗次数。
+- **不落日志**：重写 `BaseHTTPRequestHandler.log_message` 为静默；仅向 stderr 输出脱敏事件（如 `[share] delivered (1/1) to 203.0.113.x, token burned, exiting`），**除首次打印到交互终端外，token 永不出现在日志、参数列表或文件中**。
+- **响应头防缓存**：强制附带 `Cache-Control: no-store, no-cache, must-revalidate`、`Pragma: no-cache`、`X-Robots-Tag: noindex`。
+- **TTL 硬上限**：默认 `180s`，代码硬限制最大 `600s`，防止被误用为常驻服务。
+- **防火墙原则（不偷偷改规则）**：默认不修改 `ufw`/`firewalld`/`iptables`。若探测到防火墙开启且未指定 `--local-only`，在终端醒目提示：
+  - 方案 A：使用已放行端口 `--port <port>`；
+  - 方案 B（最安全）：`windrush share --local-only --port 18080`，本地执行 `ssh -L 18080:127.0.0.1:18080 user@server` 后扫码/导入。
+- **二维码实现**：优先检测系统 `qrencode -t ANSIUTF8`；缺失时自动降级调用内置 `server/lib/qr_mini.py`（纯 Python 实现 Byte mode Version 1~10 ECC-L，约 180 行，用 UTF-8 半块字符 `▀`/`▄`/`█`/` ` 渲染，覆盖 ≤271 字节 URL，零依赖）。
+- **诚实安全边界**：默认走短时明文 HTTP（因自签 TLS 会被主流手机客户端拒收），终端与 README 必须明示此边界；若用户已有证书，支持可选 `--tls-cert <pem> --tls-key <key>` 启用 HTTPS。
+
+---
+
+## 5. 多入口健康检查（`windrush check`）设计
+
+### 5.1 定位决策
+- **不新增常驻进程，不膨胀 204 探针**：204 探针保持 v1.1 极简被动响应，多入口检查作为按需 CLI 命令 `windrush check`（可被 `windrush status --with-endpoints` 复用）。
+
+### 5.2 实现规格
+- 输入源（优先级从高到低）：
+  1. `--endpoint <target>`（可重复，支持 `http(s)://host:port/path` 走 204 探针，或 `tcp://host:port` 走 TCP 建连）。
+  2. `--endpoints-file <path>`（每行一个 target）。
+  3. 默认自动读取 `/etc/windrush/nodes.json`（或 `~/.config/windrush/nodes.json`）中的 `endpoints` 列表。
+- 执行机制：Python3 `concurrent.futures.ThreadPoolExecutor(max_workers=8)` 并发探测，单目标默认超时 `--timeout 3` 秒。
+- 输出：支持人类表格与 `--json`，给出每个入口的 `status` (`up`/`down`)、`probe_type` (`http_204`/`tcp`)、`http_status`、`rtt_ms`、`error`，以及汇总 `up_count`/`total_count`。
+- 退出码：全部 up → `0`；部分 up → `2`（degraded）；全部 down → `1`（unhealthy）。
+
+---
+
+## 6. 测试矩阵扩展、验收标准与回滚
+
+### 6.1 `tests/test-matrix.sh` 扩展（现有 56 项全保留 + 新增 24 项 = 80 项）
+1. **远程链式与多落地（8 项）**
+   - 无 `--remote-target` 回归：与 v1.1 配置语义一致
+   - 单 `ss2022` URI 生成 + mux 字段校验
+   - 单 `socks5` URI 生成（确认无 mux 字段）
+   - 多落地（2+）`urltest` 生成 + 防环路 `route.rules` 校验
+   - 多落地 `selector` 生成 + `default` 指向校验
+   - IPv6 URI（`[::1]:443`）解析正确性
+   - `--remote-targets-file` 读取 + 非法 URI 明确报错
+   - `--keep-local-direct` 与回环共存校验
+2. **`windrush status` 体检（6 项）**
+   - 正常 mock 环境 → `healthy` + exit 0 + `--json` 合法性
+   - 服务停止态 → `unhealthy` + exit 1
+   - 多落地 1 up 1 down → `degraded` + exit 2
+   - 模拟无 root / OpenVZ（kernel 只读）→ 不崩溃、不误报 exit 1
+   - **安全红线断言**：`status` 与 `status --json` 输出中 grep 当前配置密码必须为空
+   - `NO_COLOR=1` 输出不含 ANSI 转义序列
+3. **一次性订阅扫码 `share`（6 项）**
+   - 首次 `GET /s/<token>` 返回 200 + 合法订阅 + `Cache-Control: no-store`
+   - 用后即焚：第 2 次请求失败且服务进程已退出
+   - 错误 token 返回 404 + 连续 10 次错误触发自毁退出（exit 3）
+   - `HEAD` 请求返回 405 且不消耗一次性额度
+   - `--ttl 2` 超时自动退出
+   - `qr_mini.py` 单元测试（无 `qrencode` 时输出非空且行列对称的 UTF-8 矩阵）
+4. **多入口健康检查 & 客户端兼容（4 项）**
+   - 本地 mock 2 个 204 HTTP server + 1 个未监听端口 → `check --json` 返回 `2/3`、exit 2 及有效 RTT
+   - v1.1 格式 `nodes.json` 喂给 `gen_clients.py` 100% 兼容
+   - v1.2 多入口 `nodes.json` 喂给 `gen_clients.py` 生成带 `url-test` 分组的 Clash/sing-box 配置
+   - 既有 56 项全量无回归
+
+### 6.2 验收标准
+- `tests/test-matrix.sh` **80/80 全绿**。
+- 在干净 Linux（root+systemd）与受限环境（非 root / 容器）各跑通 1 次端到端流程：部署 → `status` → `share` 扫码/拉取 → `check`。
+- 用 v1.1 现存配置与 `nodes.json` 直接执行 v1.2 `status` 和 `gen_clients.py`，零报错、密码与 204 探针路径保持原样。
+
+### 6.3 原子更新与回滚机制
+- 任何配置变更前自动备份至 `/etc/windrush/backups/<YYYYMMDD-HHMMSS>/`（保留最近 5 份）。
+- 写入新 `config.json` 前必须经过 `sing-box check -c <tmp_file>`；失败则删除临时文件、不触碰现网配置、不重启服务。
+- 一键回滚：支持从备份目录恢复 `config.json`/`nodes.json` 并重启服务；或直接切回 tag `v1.1.0`（数据格式完全向后兼容）。
+
+---
+
+## 7. README 同步要点
+
+1. **特性矩阵更新**：补充 v1.2 四项能力（远程链式/多落地、`windrush status`、`windrush share` 一次性扫码、`windrush check` 多入口体检）。
+2. **多拓扑实战示例**：给出“入口中转 → 单落地”“入口中转 → 多落地 `urltest`”命令，并主推 `--remote-targets-file`（解释避免命令行泄露密码）。
+3. **运维体检章节**：列出 `windrush status` / `--json` 退出码表（`0`/`1`/`2`）、`windrush check` 示例，以及对接 `cron` 告警的一行示例。
+4. **临时订阅安全说明**：明确写清一次性 token、用后即焚、不落日志、**短时明文 HTTP 边界**，并给出 `--local-only` + `ssh -L` 最安全用法。
+5. **升级兼容说明**：注明 v1.1 → v1.2 平滑升级，原有配置、密码、204 探针路径不变。
+6. **路线图更新**：将 v1.2 标为已完成，同步下方 v1.3 与 v2.0 清晰边界。
+
+---
+
+## 8. v1.3.0 规划与 v1.2 / v1.3 / v2.0 分期边界
+
+原路线图 v2.0 包含多协议（Reality / Hysteria2 / TUIC / Trojan）。按**“是否需要域名/ACME 证书体系”**与**“用户刚需度”**拆分，把**零域名门槛**的高价值协议提前到 v1.3.0，把**强依赖域名+自动 TLS**的协议留到 v2.0.0：
+
+### 8.1 提前到 v1.3.0 的内容（无域名多协议破局）
+1. **协议引擎抽象（基础设施）**：
+   - 将 `server/lib/singbox.sh` 从单协议模板重构为多协议组合器（`--protocols ss2022,reality,hy2`），支持单机多入站共存、端口冲突检测、统一写入 `nodes.json`（v1.3 schema）。
+2. **VLESS + Reality（TCP + Vision）** — *头号刚需，零域名零证书*：
+   - 利用 `sing-box generate reality-keypair` 自动生成 x25519 密钥对与 `short_id`。
+   - 支持 `--reality-sni <domain>`（提供经过验证的默认候选，启动前探测目标 SNI 是否支持 TLS1.3+H2）。
+   - 完美契合 WindRush“裸 IP 单机开箱即用”定位。
+3. **Hysteria2（UDP，弱网/高丢包加速）** — *裸 IP 自签即可落地*：
+   - 默认生成自签 ECDSA 证书 + 输出证书 SHA256 pin（或客户端配置明确标注自签边界）；已有证书时支持 `--tls-cert/--tls-key`。
+   - 支持可选 `--hy2-port-hop <start-end>`（通过 iptables/nftables 端口跳跃，无 root/OpenVZ 自动跳过并诚实提示）。
+4. **全链路配套**：
+   - `gen_clients.py` 扩展支持 VLESS-Reality 与 Hysteria2（Clash/mihomo、sing-box、标准分享 URI）。
+   - `windrush status` 扩展 UDP 端口监听检测、Reality 密钥完整性检查、`windrush share` 直接复用分发多协议订阅。
+
+### 8.2 留在 v2.0.0 的内容（有域名 TLS 生态 + 重型能力）
+- **Trojan**：强依赖合法域名与可信 TLS 证书，否则失去伪装价值；需与 **ACME 自动签发/续期** 一起落地。
+- **TUIC v5**：同样强依赖 TLS，且与 Hysteria2 同属 QUIC/UDP 赛道，在 v1.3 已有 Hy2 后边际收益较低，放 v2.0 补齐。
+- **ACME 证书管理、GeoIP/GeoSite 分流规则引擎、多用户管理与流量统计**：统一留 v2.0，防止 v1.3 复杂度失控。
+
+### 8.3 三阶段清晰边界（给 Muse 的执行路线）
+- **v1.2.0（当前立即执行）**：**SS2022 体系内的多拓扑 + 可观测 + 易分发**（链式/多落地、`status`、`share`、`check`）。不动协议层、不引入 TLS/密钥对生成。
+- **v1.3.0（v1.2 验收发版后紧接推进）**：**零域名多协议引擎**（SS2022 + VLESS-Reality + Hysteria2 同机共存 + 全客户端导出），直接复用 v1.2 的 `status`、`share`、链式出站底座。
+- **v2.0.0（远期）**：**域名/ACME 生态 + Trojan/TUIC + 多用户/路由分流**。
+
+---
+
+### 给 Muse 的 v1.2.0 落地顺序建议
+1. 先建统一 CLI 骨架 `server/windrush` 与 `nodes.json` v1.2 兼容解析。
+2. 落地远程链式与多落地（`server/lib/singbox.sh` + `gen_clients.py` 兼容更新）。
+3. 落地 `windrush status` 与 `windrush check`（`status.sh` + `status_probe.py`），顺带把脱敏检查与退出码跑通。
+4. 落地 `windrush share`（`share_server.py` + `qr_mini.py`）。
+5. 补齐 `tests/test-matrix.sh` 新增 24 项至 80/80 全绿，最后同步 `README.md` 并打 `v1.2.0` tag。

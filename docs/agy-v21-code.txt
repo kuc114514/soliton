@@ -1,0 +1,32 @@
+测试矩阵正在后台运行中，等待执行完成后核对全部用例结果。
+已修复测试脚本中 `grep_q` 参数顺序导致的等待问题，正在重跑全量测试矩阵。
+已按 [agy-v21-design.txt](file:///home/hatch/workspace/latency-accel/docs/agy-v21-design.txt) 在当前仓库落地 WindRush `v3.0.0` 核心代码并完成全量自测（未推送、未发博客/Threads）。
+
+### 改动文件清单
+
+1. **新增 [detector.py](file:///home/hatch/workspace/latency-accel/server/lib/detector.py)**
+   - 实现四层只读探测（进程/systemd/Docker 端口映射、`ss -tulnp` 与 `/proc/net` 回退、白名单 JSON/JSONC/YAML/TOML 配置元信息解析、内核/虚拟化/网络栈与软路由识别）。
+   - **零凭据泄漏防线**：命令行内联密码参数在入口剥离；白名单抽取配置元信息、禁止打开面板 SQLite 库、禁止 `docker inspect`；输出前递归清洗所有敏感键（`uuid`/`password`/`privateKey`/`shortIds`/`secret`/`token`/`auth` 等）。
+   - 支持 `--detect-only`、`--json`、`--fixture FILE`。
+
+2. **新增 [planner.py](file:///home/hatch/workspace/latency-accel/server/lib/planner.py)**
+   - 实现场景决策树（优先级严格为 **直连 > 中转 > 住宅** + 软路由 `R` / `K0`）：覆盖 `S1-A/B/C`、`S2-A/B/C`、`S3-A/B`、`R`。
+   - 强制 `touch_existing=False`（无损并行、不改原配置），默认关闭实验出口（`experimental_v2_egress=False`）。
+   - 实现 `resolve_port_conflicts()`，自动避让已占用 TCP/UDP 端口及内部端口冲突，支持 `--json` 与 `--shell` 输出。
+
+3. **更新 [install.sh](file:///home/hatch/workspace/latency-accel/server/install.sh)、[singbox.sh](file:///home/hatch/workspace/latency-accel/server/lib/singbox.sh)、[kernel.sh](file:///home/hatch/workspace/latency-accel/server/lib/kernel.sh)**
+   - 接入 `--detect-only`（含 `--json`/`--fixture` 透传）、`--mode auto|egress|router`、`--egress-mode split|global`、`--no-touch-existing`（默认开启）、`--experimental-v2-egress`（默认关闭）。
+   - `auto` 模式默认直连优先：空白 VPS 走 `direct`，已有现代节点默认 L0 无损底座（`kernel-only`），已有传统节点走 L0+L1 并行新端口（自动端口避让，原配置零修改），软路由自动走 `router`（不启公网服务端，写入 conntrack 内核调优与 `router-guide.txt`）。
+   - `egress` 模式支持住宅出口默认 `split` 按需分流（AI/流媒体域名走住宅，其余直连）与 `global` 全局出口。
+   - 保持所有 `v2.0.1` 参数与默认行为向下兼容；交互向导调整为直连优先顺序。
+
+4. **更新 [get.sh](file:///home/hatch/workspace/latency-accel/get.sh)、[VERSION](file:///home/hatch/workspace/latency-accel/VERSION)、[windrush](file:///home/hatch/workspace/latency-accel/server/windrush)**
+   - `get.sh` 默认向导顺序改为直连优先（无模式参数时默认透传 `--mode auto`）。
+   - 版本号更新至 `3.0.0`。
+
+5. **更新 [test-matrix.sh](file:///home/hatch/workspace/latency-accel/tests/test-matrix.sh)**
+   - 保留原有 151 项基线回归用例，新增 `v3.0.0` 探测（Xray/Hy2/Docker/3x-ui/损坏 JSON/OpenVZ/OpenWrt）、零凭据泄漏审计、决策树全分支与端口避让、已有配置 SHA256 零变动、egress split/global、router 无公网服务端、直连优先向导等测试。
+
+### 自测结果
+执行 `bash tests/test-matrix.sh`：
+- **RESULT: PASS=174 FAIL=0**（原有 151 项回归 + 新增 23 项 v3.0.0 用例全部通过）。

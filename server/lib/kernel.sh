@@ -12,13 +12,15 @@ wr_write_sysctl() {
     [ "$WR_K_NUM" -ge 312 ] && echo "net.ipv4.tcp_notsent_lowat = 16384"
     [ "$WR_K_NUM" -ge 307 ] && echo "net.ipv4.tcp_fastopen = 3"
     echo "net.ipv4.tcp_mtu_probing = 1"
-    echo "net.ipv4.tcp_keepalive_time = 30"
-    echo "net.ipv4.tcp_keepalive_intvl = 10"
+    echo "net.ipv4.tcp_keepalive_time = 20"
+    echo "net.ipv4.tcp_keepalive_intvl = 5"
     echo "net.ipv4.tcp_keepalive_probes = 3"
     echo "net.core.rmem_max = 16777216"
     echo "net.core.wmem_max = 16777216"
-    echo "net.ipv4.tcp_rmem = 4096 87380 16777216"
-    echo "net.ipv4.tcp_wmem = 4096 65536 16777216"
+    echo "net.ipv4.tcp_rmem = 4096 131072 4194304"
+    echo "net.ipv4.tcp_wmem = 4096 65536 4194304"
+    echo "net.ipv4.tcp_retries2 = 6"
+    echo "net.ipv4.tcp_fin_timeout = 15"
     if [ "${MODE:-}" = "router" ]; then
       echo "# Router/gateway conntrack & forwarding tuning (no public proxy server)"
       echo "net.netfilter.nf_conntrack_max = 131072"
@@ -44,7 +46,7 @@ wr_apply_sysctl() {
   echo "[OK] 内核调优已生效: cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) qdisc=$WR_QDISC (跳过 $failed 项)"
 }
 
-# Root-relay tuning: initcwnd 32 (first-screen multi-packet in 1 RTT) + MSS clamp 1360
+# Root-relay tuning: initcwnd 16 (32 bursts trigger policer tail-drop at peak, agy audit) + MSS clamp 1360
 # (kill PMTU blackhole jitter under stacked encapsulation). Best-effort, reversible.
 wr_apply_route_tune() {
   [ "$WR_CAN_SYSCTL" = "1" ] || return 0
@@ -52,7 +54,7 @@ wr_apply_route_tune() {
   gw="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
   dev="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
   if [ -n "$gw" ] && [ -n "$dev" ]; then
-    ip route change default via "$gw" dev "$dev" initcwnd 32 initrwnd 32 2>/dev/null       && echo "[OK] initcwnd/initrwnd=32 ($dev)" || echo "[WARN] initcwnd 设置跳过"
+    ip route change default via "$gw" dev "$dev" initcwnd 16 initrwnd 16 2>/dev/null       && echo "[OK] initcwnd/initrwnd=16 ($dev)" || echo "[WARN] initcwnd 设置跳过"
   fi
   if command -v iptables >/dev/null 2>&1; then
     local ports="${WR_MSS_PORTS:-9080:9087}"
