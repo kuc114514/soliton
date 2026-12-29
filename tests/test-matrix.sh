@@ -275,13 +275,15 @@ assert ut and ut[0]["tag"] == "windrush-auto" and len(ut[0]["outbounds"]) == 3
 PY
 O="$TMP/r6"
 run_case "r6 single node direct" "$O" "${MOCK_ENV[@]}" -- --mode direct --count 1
-check "single node: main group only, no url-test" bash -c "grep -q '🚀 节点选择' '$O/client/mihomo-proxies.yaml' && ! grep -q 'url-test' '$O/client/mihomo-proxies.yaml'"
+check "single node: main group + keepwarm only, no auto url-test" bash -c "grep -q '🚀 节点选择' '$O/client/mihomo-proxies.yaml' && grep -q 'WindRush-KeepWarm' '$O/client/mihomo-proxies.yaml' && ! grep -q '⚡ 自动' '$O/client/mihomo-proxies.yaml'"
 
 echo "== v1.2 windrush status/check =="
 P=$((21000 + $$ % 8000))
 SCONF="$TMP/sconf"; mkdir -p "$SCONF" "$TMP/fakebin" "$TMP/procbin"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/fakebin/sing-box"; chmod +x "$TMP/fakebin/sing-box"
-cp "$(command -v sleep)" "$TMP/procbin/sing-box"
+# Fake daemon process: exec -a sets argv[0]=sing-box without copying a binary
+# into $TMP (copied binaries may not execute on some CI runners, which made
+# every status check fail there while passing locally).
 python3 - "$SCONF" "$P" <<'PY'
 import json, os, sys
 conf, p = sys.argv[1], int(sys.argv[2])
@@ -317,14 +319,14 @@ for port in (int(sys.argv[1]), int(sys.argv[1]) + 2):
 time.sleep(120)
 " "$P" & LISTEN_PID=$!
 python3 server/probe204.py --port $((P + 1)) --path /p/test1234 & PROBE2_PID=$!
-"$TMP/procbin/sing-box" 120 & FAKE_PID=$!
+bash -c 'exec -a sing-box sleep 120' & FAKE_PID=$!
 sleep 1
 STATUS_ENV=(PATH="$TMP/fakebin:$PATH" WR_MOCK_VIRT=kvm WR_MOCK_INIT=systemd
             WR_MOCK_IS_ROOT=1 WR_MOCK_TCP_CC=bbr WR_MOCK_QDISC=fq)
 
 env "${STATUS_ENV[@]}" ./server/windrush status --conf-dir "$SCONF" --json > "$TMP/status.json" 2>&1
 rc=$?
-[ "$rc" = "0" ] && ok "status healthy exit 0" || bad "status healthy exit 0 (got $rc)"
+[ "$rc" = "0" ] && ok "status healthy exit 0" || { bad "status healthy exit 0 (got $rc)"; echo "--- status.json (diagnostic) ---"; cat "$TMP/status.json"; }
 pycheck "status json eight checks healthy" "$TMP/status.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -668,11 +670,11 @@ t.bind(('127.0.0.1', q)); t.listen(5)
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', q + 1))
 time.sleep(60)
 " "$Q" & QLISTEN_PID=$!
-"$TMP/procbin/sing-box" 60 & QFAKE_PID=$!
+bash -c 'exec -a sing-box sleep 60' & QFAKE_PID=$!
 sleep 1
 env "${STATUS_ENV[@]}" ./server/windrush status --conf-dir "$QCONF" --json > "$TMP/qstatus.json" 2>&1
 rc=$?
-[ "$rc" = "0" ] && ok "status v1.3 healthy exit 0" || bad "status v1.3 healthy exit 0 (got $rc)"
+[ "$rc" = "0" ] && ok "status v1.3 healthy exit 0" || { bad "status v1.3 healthy exit 0 (got $rc)"; echo "--- qstatus.json (diagnostic) ---"; cat "$TMP/qstatus.json"; }
 pycheck "status udp listen + protocols complete" "$TMP/qstatus.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -854,7 +856,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.4.0" bash -c "./server/windrush --version | grep -q '3.4.0'"
+check "windrush --version is 3.5.0" bash -c "./server/windrush --version | grep -q '3.5.0'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1194,7 +1196,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.4.0" bash -c "[ \"\$(cat VERSION)\" = 3.4.0 ]"
+check "VERSION is 3.5.0" bash -c "[ \"\$(cat VERSION)\" = 3.5.0 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1258,6 +1260,57 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   out=fn({proxies:[],"proxy-providers":null,"proxy-groups":[],"rules":[]});
   assert.deepStrictEqual(grp(out,"⚡ 自动").proxies,["DIRECT"]);
   assert.ok(out["proxy-groups"].every(g=>!("use" in g)));
+}'
+fi
+
+echo "== v3.5.0 keepwarm tunnel warming =="
+check "keepwarm in templates+gen" bash -c "grep -q WindRush-KeepWarm client/flclash-override.js && grep -q WindRush-KeepWarm client/clash-verge-override.js && grep -q WindRush-KeepWarm server/lib/gen_clients.py"
+pycheck "mihomo yaml keepwarm hidden group" <<'PYEOF'
+import sys
+sys.path.insert(0, "server/lib")
+import gen_clients as g
+for mode in ("direct", "relay"):
+    m = {"version": "3.5.0", "mode": mode, "host": "203.0.113.10",
+         "probe_port": 18080 if mode == "relay" else 0, "probe_path": "/generate_204",
+         "udp": True, "client_mux": True, "srs_routing": False,
+         "chain": {"enabled": False, "remotes": []}, "endpoints": [], "protocols": {},
+         "nodes": [{"name": "node0", "port": 9080, "password": "x",
+                    "method": "2022-blake3-aes-128-gcm"},
+                   {"name": "node1", "port": 9081, "password": "x",
+                    "method": "2022-blake3-aes-128-gcm"}]}
+    y = g.render_mihomo_yaml(g.normalize(m))
+    assert y.count('"WindRush-KeepWarm"') == 1, (mode, y)
+    assert "lazy: false" in y and "interval: 45" in y
+    assert 'proxies: ["node0"]' in y  # default: first node only
+PYEOF
+if command -v node >/dev/null 2>&1; then
+  check "keepwarm node test" node -e '
+const fs=require("fs"),assert=require("assert");
+for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
+  const src=fs.readFileSync(f,"utf8").replace("__VPS_IP__","203.0.113.10").replace("__PASSWORD_9080__","x");
+  const load=(txt)=>(function(){return eval(txt+";main");})();
+  const grp=(out,n)=>out["proxy-groups"].find(g=>g.name===n);
+  const base=()=>({proxies:[{name:"香港 01",type:"ss",server:"a",port:1},{name:"香港 02",type:"ss",server:"b",port:2}],
+    "proxy-groups":[{name:"手动",type:"select",proxies:["香港 01"]}],rules:["MATCH,手动"]});
+  let out=load(src)(base());
+  const kw=grp(out,"WindRush-KeepWarm");
+  assert.ok(kw && kw.type==="url-test" && kw.hidden===true && kw.lazy===false);
+  assert.strictEqual(kw.interval,45); assert.strictEqual(kw.timeout,5000); assert.strictEqual(kw.tolerance,150);
+  assert.strictEqual(kw.url,"http://www.gstatic.com/generate_204");
+  assert.deepStrictEqual(kw.proxies,["⚡ 风驰落地"]);
+  assert.strictEqual(out["proxy-groups"].filter(g=>!g.hidden).length,2);
+  assert.ok(!JSON.stringify(out.rules).includes("WindRush-KeepWarm"));
+  assert.ok(!grp(out,"🚀 节点选择").proxies.includes("WindRush-KeepWarm"));
+  // idempotent: run override on its own output
+  out=load(src)(out);
+  assert.strictEqual(out["proxy-groups"].filter(g=>g.name==="WindRush-KeepWarm").length,1);
+  // switch off -> no keepwarm group, back to v3.4.0 shape
+  out=load(src.replace("KEEPWARM_INTERVAL = 45","KEEPWARM_INTERVAL = 0"))(base());
+  assert.strictEqual(grp(out,"WindRush-KeepWarm"),undefined);
+  // direct mode: keepwarm present, single visible group
+  out=load(src.replace("MODE = \"relay\"","MODE = \"direct\""))(base());
+  assert.ok(grp(out,"WindRush-KeepWarm"));
+  assert.strictEqual(out["proxy-groups"].filter(g=>!g.hidden).length,1);
 }'
 fi
 

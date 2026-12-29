@@ -1,0 +1,11 @@
+**结论：PASS，可发版。**（基于所提供的纯文本落地清单逐项复审，无必须修项。）
+
+逐条验收：
+- **覆盖范围**：三处覆写脚本 + Mihomo YAML 同步落地 — PASS
+- **保活组配置**：`WindRush-KeepWarm` 使用 `url-test` + `http://www.gstatic.com/generate_204`、`interval: 45`、`timeout: 5000`、`tolerance: 150`，且具备关键项 `lazy: false`（无规则引用仍定时保活）与 `hidden: true`（隐藏不污染 UI） — PASS
+- **探测策略与开关**：默认仅探首个 SS 风驰节点（避免探测放大），`KEEPWARM_INTERVAL=0` 可关、`KEEPWARM_ALL=true` 可全探 — PASS
+- **模式与可见组约束**：`relay` / `direct` 均已加入，且可见组数 `relay` 恒 2、`direct` 恒 1 — PASS
+- **幂等性**：`groupMap` 跳过同名组，重复执行不重复插入 — PASS
+- **验证与发版同步**：209/209 测试全过（覆盖开关/幂等/direct/可见组断言），`VERSION` / `README` / `CHANGELOG` / `QUICKSTART` / `VERSIONING` 已同步 `3.5.0` 并含 CI 修复 — PASS
+
+**必须修项**：无。

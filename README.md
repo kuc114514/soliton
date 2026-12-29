@@ -8,7 +8,7 @@
 不换机场、不换落地、不动原节点，一套脚本覆盖所有用户：**直连加速（优先）/ 中转提速 / 指定IP·住宅出口 / 软路由 / 纯内核调优**，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.4.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.5.0-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -23,7 +23,9 @@
 
 ![架构](docs/assets/architecture.svg)
 
-> **v3.4.0 proxy-providers 订阅覆盖版已发布**：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并/Sub-Store 常见形态）此前覆写后前置池只剩 DIRECT、中转被静默绕过；现 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动自动注入 `use` + 信息节点 `exclude-filter`，⚡ 自动有 provider 时绝不放 DIRECT。无 provider 的订阅行为与 v3.3.1 一致，仍只留两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
+> **v3.5.0 隧道保温版已发布**：新增隐藏组 `WindRush-KeepWarm`（url-test，45s 穿过风驰节点探公网 204，`lazy: false`），保 h2mux 温、防机场中转/NAT 闲置回收后首包冷启动，并补齐此前只有前置探活、没有完整隧道探活的盲区。默认只保温首个风驰节点（约 1.5–3 MB/天），脚本顶部 `KEEPWARM_INTERVAL = 0` 一键关（蜂窝省电）、`KEEPWARM_ALL = true` 保温全部节点；可见组仍只有两个，探活失败不阻断主组。详见 [CHANGELOG](CHANGELOG.md)。
+>
+> **v3.4.0 proxy-providers 订阅覆盖版**：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并/Sub-Store 常见形态）此前覆写后前置池只剩 DIRECT、中转被静默绕过；现 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动自动注入 `use` + 信息节点 `exclude-filter`，⚡ 自动有 provider 时绝不放 DIRECT。无 provider 的订阅行为与 v3.3.1 一致，仍只留两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
 
 > **v3.0.0 全覆盖版**：优先级 **直连加速 > 中转提速 > 指定IP/住宅出口**。启动先只读探测 VPS 已有节点/协议/端口/面板（xray/sing-box/ss/vless/reality/hy2/trojan、3x-ui 等，凭据字段绝不读取输出），空白机一键直连新建，已有现代节点只加内核底座不重复造轮子，已有传统节点并行新端口升级、原配置零修改，软路由不启公网服务端。`--detect-only` 只体检，`--mode auto`（默认）场景自适应，`--mode egress --egress-mode split|global` 住宅分流/全局。v2 实验出口仍默认关。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -289,6 +291,7 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v3.3.0** 两分组通用脚本：节点选择+前置中转(自动)，多机场适配
 - [x] **v3.3.1** 两分组映射治本：嵌套分组递归判定、前置池含单个香港、Mihomo 无重名组、tolerance 全客户端统一 40
 - [x] **v3.4.0** proxy-providers 订阅覆盖：use 注入两分组+⚡自动、信息节点 exclude-filter、无内联节点时 ⚡自动 不放 DIRECT
+- [x] **v3.5.0** 隧道保温：隐藏 WindRush-KeepWarm 组 45s 全链路探活保 h2mux 温、治闲置冷启动，可见组恒两组、开关可关
 - **性能天花板**（agy 2026-12-27 评估）：直连出口已撞物理 RTT 天花板，调参只能再抠 <8%；住宅出口与晚高峰 P95 仍有真实空间。真实提速项与玄学清单见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
 

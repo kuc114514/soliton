@@ -172,6 +172,8 @@ var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
 var CLIENT_MUX = {"true" if meta["client_mux"] else "false"}; // 高丢包关 mux: install --client-mux off
+var KEEPWARM_INTERVAL = 45; // 隧道保温秒数（隐藏组探风驰节点保 h2mux 温、防闲置冷启动）；0=关，蜂窝省电可关
+var KEEPWARM_ALL = false; // true=保温全部风驰节点（流量/连接数随节点数线性放大）；默认只保温首个
 var NODES = [
 {nodes_js}
 ];
@@ -248,6 +250,13 @@ var EXTRA = {extra_js};
     groups.push(frontGroup);
     groups.push(autoGroup);
   }}
+  // 隧道保温（v3.5.0，agy 设计）：隐藏 url-test 穿过风驰节点探公网 204，保 h2mux 温、
+  // 防机场中转/NAT 闲置回收后首包冷启动；lazy:false 是关键（隐藏组无规则命中，
+  // lazy:true 永不测速等于没加）。不被任何规则/可见组引用，探活失败不阻断 select 主组。
+  if (KEEPWARM_INTERVAL > 0 && NODES.length > 0) {{
+    var kwNames = KEEPWARM_ALL ? NODES.map(function (n) {{ return n.name; }}) : [NODES[0].name];
+    groups.push({{ name: "WindRush-KeepWarm", type: "url-test", url: "http://www.gstatic.com/generate_204", interval: KEEPWARM_INTERVAL, tolerance: 150, timeout: 5000, lazy: false, hidden: true, proxies: kwNames }});
+  }}
   // 订阅原分组移除：直连组->DIRECT、拦截组->REJECT、其余->主组，避免国内绕海外/广告走住宅
   var groupMap = {{}};
   var builtins = {{ "DIRECT": 1, "REJECT": 1, "REJECT-DROP": 1, "PASS": 1, "COMPATIBLE": 1 }};
@@ -306,7 +315,7 @@ var EXTRA = {extra_js};
   }}
   config["proxy-groups"].forEach(function (og) {{
     if (!og || !og.name) return;
-    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动") return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm") return;
     var kind = resolveTarget(og.name, 0, {{}});
     groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   }});
@@ -425,6 +434,18 @@ def render_mihomo_yaml(meta):
             "    tolerance: 40",
             "    hidden: true",
             f"    proxies: [{names}]",
+        ]
+    if meta["nodes"]:
+        groups += [
+            '  - name: "WindRush-KeepWarm"  # v3.5.0 隧道保温隐藏组，删此组即关（蜂窝省电）',
+            "    type: url-test",
+            '    url: "http://www.gstatic.com/generate_204"',
+            "    interval: 45",
+            "    tolerance: 150",
+            "    timeout: 5000",
+            "    lazy: false",
+            "    hidden: true",
+            f"    proxies: [{json.dumps(meta['nodes'][0]['name'], ensure_ascii=False)}]",
         ]
     lines += ["proxy-groups:"] + groups
     if meta["srs_routing"]:

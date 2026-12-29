@@ -3,6 +3,16 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.5.0 — 隧道保温版
+
+每日改进：与 agy 讨论定版，Muse 落地。向后兼容 v3.4.0，不改服务端端口/密码/协议；`KEEPWARM_INTERVAL = 0` 即完全退回 v3.4.0 行为。
+
+- 真问题：此前只有 ⚡ 自动探「前置 → VPS 探针」，没有探「手机 → 前置 → 风驰节点 → 公网出口」的完整隧道；手机闲置 60–180s 后机场中转/NAT 静默回收 h2mux 长连接，下次打开 App 首包撞冷启动重连（数百 ms 至 1s+），keep-alive 15 只保 TCP 层、保不住中转应用层回收。
+- 新增隐藏组 `WindRush-KeepWarm`（覆写脚本三处同步 + Mihomo YAML 生成器）：url-test 穿过风驰节点探 `http://www.gstatic.com/generate_204`，`interval: 45`（小于常见 60–120s 闲置超时）、`timeout: 5000`、`tolerance: 150`、`hidden: true`，关键是 `lazy: false`——隐藏组无规则命中，mihomo 默认 lazy:true 永不测速、等于没加。
+- 默认只保温首个风驰节点（成本 O(1)，约 1.5–3 MB/天；全探会让流量/连接数随节点数线性放大、易触机场并发限流），`KEEPWARM_ALL = true` 可保温全部；relay/direct 双模式都加（direct 此前无任何端到端探活）。蜂窝待机耗电敏感者设 `KEEPWARM_INTERVAL = 0` 关闭。
+- 不被任何规则/可见组引用，可见组恒为两个（relay）/一个（direct）；探活失败只影响面板延迟显示，不阻断 select 主组选节点。重复执行覆写幂等（同名组只留一个）。
+- 另含 CI 修复：release workflow 支持手动触发只跑测试矩阵；测试假进程改 `exec -a`（复制二进制在部分 CI runner 上不可执行）。
+
 ## v3.4.0 — proxy-providers 订阅覆盖版
 
 每日改进：与 agy 讨论定版，Muse 落地。向后兼容 v3.3.1，不改服务端端口/密码/协议；无 `proxy-providers` 的订阅覆写输出与 v3.3.1 一致。

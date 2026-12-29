@@ -1,0 +1,82 @@
+### 1. 今日决策与依据（v3.4.0 → v3.5.0）
+
+**选定改进**：新增 **`WindRush-KeepWarm` 隐藏 `url-test` 组（全链路端到端预热 + 探活）**。
+
+**为何是真实改进（非硬凑）**：
+1. **同时解决两个真实短板**：
+   - **治本提速**：消除闲置后首包冷启动（免去每次唤醒重做 `前置 dialer-proxy + TCP + TLS + h2mux` 建连，省去数百 ms 至 1s+ 首包延迟）；并在 `前置自动` 切节点后 45s 内自动重建温隧道。
+   - **补齐探测覆盖盲区**：v3.4.0 仅由 `前置自动` 探 `前置 -> VPS:18080/generate_204`，完全不覆盖风驰协议层、h2mux 与公网出口；本改进实现 `客户端 -> (前置) -> 风驰VPS -> 公网出口` 完整隧道探活。
+2. **为何今日不选其他 P0**：`smux` 参数与现行 `min-streams: 1` 冲突且缺真机 A/B（已排除）；`fake-ip` / `tun mtu1400` 有现网兼容性与分片风险；`quickack` 依赖内核/真机实测，无法仅靠自动测试闭环验证。本方案**零服务端/VPS改动、向后兼容、可见组恒为 2、可 100% 自动化测试验收**。
+
+---
+
+### KeepWarm 隐藏组关键技术评估
+
+| 评估维度 | 结论与量化依据 |
+|---|---|
+| **是否真保 h2mux 温** | **是，但必须显式设置 `lazy: false`。** Mihomo 中 `url-test` 复用可见组同一 `ProxyAdapter` 实例，探测请求会走该节点的 `smux(h2mux)` 与 `dialer-proxy`，在池中维持至少 1 条热连接（首包零握手），并穿透 L7 中转空闲回收。**致命坑**：Mihomo `url-test` 默认 `lazy: true`（仅当流量命中该组时才定时测速），而隐藏组无规则路由经过，**不写 `lazy: false` 会完全失效**。 |
+| **流量与耗电量级** | **流量极低**：单次 `generate_204` 经温 h2mux 仅 ~0.5–1.5 KB；`interval: 45` 约 1,920 次/天 ≈ **1.5–3 MB/天/节点**（~45–90 MB/月）。**耗电**：桌面/Wi-Fi 几乎无感；蜂窝网络下因 `lazy: false` 24h 定时唤醒基带，待机约增 **2–5%/天**（考虑到现网已有 `keep-alive: 15`，活跃连接期增量很小，主要成本在长时间锁屏断连后仍周期建连，故必须提供 `KEEPWARM_INTERVAL=0` 一键关闭开关）。 |
+| **失败是否误标 dead** | **不会阻断主链路。** `URLTest` 会更新节点延迟历史与该 URL 的存活状态，但主可见组若为 `select` 类型，**无论探活失败与否均强制走所选节点，不误切/不断网**；仅客户端面板延迟显示超时直至 45s 后自愈。若未来风驰主组为多节点 `fallback/url-test`，全失败时 Mihomo 也会兜底回第一个节点。选用稳定 204 端点 + `timeout: 5000` 可把单次抖动误报降到最低。 |
+| **`direct` 模式是否加** | **加（与 `relay` 模式统一逻辑）。** `direct` 同样走 `TLS + h2mux`，保活仍可消减直连冷启动，且 `direct` 模式下没有 `前置自动` 探活，keepwarm 恰好补齐直连端到端健康监测；同时不增加可见组数量，减少双模式分支分叉。 |
+| **多节点：全探还是只探首个** | **默认只探首个主节点，提供 `KEEPWARM_ALL` 开关（默认 `false`）。** 原因：全探会让流量、电量、机场中转并发连接数随风驰节点数线性放大（N 节点同时在单机场节点上挂 N 条长连接易触并发限流）。默认仅取首节点保证 O(1) 成本；多 VPS 热备用户可按需设 `KEEPWARM_ALL = true`（若需进一步防滥用，可在文档注明全探线性放大成本）。*已知取舍*：用户手动切至第 2 个风驰节点时，默认策略只预热第 1 个，需将常用节点放首位或开启 `KEEPWARM_ALL`。 |
+| **组名与 `interval`** | **组名：`WindRush-KeepWarm`**（纯 ASCII、无 emoji/编码边界、绝不与任意机场中文分组冲突、日志/API 一眼可辨内部合成组）。**`interval: 45`**（秒）：常见机场 L7 中转/NAT 空闲超时为 60s–120s，`45s` 留出 15s 安全余量，又不至于过于激进。 |
+
+---
+
+### 2. 落地步骤（供 Muse 执行）
+
+#### 涉及文件（均不触碰服务端/VPS 及 Chen 手机现网脚本；不自动发博客/Threads）
+1. **三处同步的覆写脚本**（仓库内现有 3 份覆写脚本保持逻辑与常量完全一致，版本号升至 `v3.5.0`）。
+2. **自动化测试文件**（新增/扩展对应断言用例）。
+3. **README（全局同步）**与版本变更记录（补充 v3.5.0 说明、参数/开关说明、蜂窝耗电与多节点取舍提示）。
+
+#### 精确参数与注入结构
+在覆写脚本顶部统一暴露配置常量（均向后兼容，无配置时取默认值）：
+- `KEEPWARM_INTERVAL = 45`（数字，秒；`<= 0` 或 `false` 时完全跳过注入）
+- `KEEPWARM_ALL = false`（布尔；`false` 仅首个风驰节点，`true` 全部风驰节点）
+- `KEEPWARM_URL = "http://www.gstatic.com/generate_204"`（走风驰节点公网出口测端到端，**不用** VPS `18080`，避免 VPS 自回环被拦且能真测出口）
+- `KEEPWARM_GROUP_NAME = "WindRush-KeepWarm"`
+
+注入到 `proxy-groups` **末尾**（不改变前两个可见组索引）的精确对象：
+```yaml
+name: WindRush-KeepWarm
+type: url-test
+proxies:
+  - <风驰节点列表按 KEEPWARM_ALL 切片后的节点名>
+url: http://www.gstatic.com/generate_204
+interval: 45
+timeout: 5000
+tolerance: 150
+lazy: false
+hidden: true
+```
+
+#### 边界与安全护栏
+1. **空节点保护**：若提取到的风驰节点数组为空，**严禁注入**空 `proxies: []` 分组（Mihomo 会直接报错拒载）。
+2. **幂等去重**：注入前先从 `proxy-groups` 过滤掉已存在的同名 `WindRush-KeepWarm`，防重复执行脚本产生重名组报错。
+3. **零规则污染**：`rules` 与两个可见组均**不得引用** `WindRush-KeepWarm`，仅作为旁路保活/探活组。
+4. **通用多机场兼容**：只从风驰节点集合构造 `proxies`，不依赖任何特定机场节点名或分组名；`relay` / `direct` 双模式共享同一注入函数。
+
+---
+
+### 3. 自动化验收断言
+
+Muse 落地后需在测试套件中全部通过以下断言（覆盖全部 3 份覆写脚本）：
+
+1. **可见组恒为 2**：`proxyGroups.filter(g => !g.hidden).length === 2`（在 `relay`、`direct`、单机场、多机场输入下均成立）。
+2. **隐藏组精确字段**：存在且仅存在 1 个 `name === "WindRush-KeepWarm"` 的组，位于 `proxy-groups` 末尾，且严格满足：`type === "url-test"`、`hidden === true`、`lazy === false`、`interval === 45`、`timeout === 5000`、`tolerance === 150`、`url === "http://www.gstatic.com/generate_204"`。
+3. **多节点默认只探首个**：输入 3 个风驰节点、`KEEPWARM_ALL = false` 时，`keepwarm.proxies.length === 1` 且等于第 1 个风驰节点名；设 `KEEPWARM_ALL = true` 时，`keepwarm.proxies.length === 3` 且与风驰节点列表完全一致。
+4. **双模式均生效**：`relay` 模式与 `direct` 模式下均正确注入，且不改动原有节点 `dialer-proxy` / `smux` / `keep-alive` 参数（`h2mux`, `max-connections: 4`, `min-streams: 1`, `keep-alive: 15` 保持不变）。
+5. **开关关闭**：`KEEPWARM_INTERVAL = 0` 时，`proxy-groups` 中不存在 `WindRush-KeepWarm`，输出与 v3.4.0 完全等价。
+6. **边界防御**：
+   - 风驰节点为空时不注入该组且不抛异常；
+   - 对同一配置连续执行两次覆写，`WindRush-KeepWarm` 仅出现 1 次（幂等）；
+   - `rules` 与可见组的 `proxies` 均不包含 `WindRush-KeepWarm`。
+7. **三处同步与文档一致性**：3 份覆写脚本的核心参数/版本均同步为 `v3.5.0`；README 中版本号、分组说明（明确“可见 2 组 + 1 隐藏保活组”）、开关与耗电提示全局一致；若环境有 Mihomo 配置校验工具，通过生成配置解析校验。
+
+---
+
+### 4. 回滚方案
+
+- **用户侧秒级关闭（零发版）**：将脚本顶部 `KEEPWARM_INTERVAL` 改为 `0`，即完全退回 v3.4.0 行为。
+- **仓库代码回滚**：单次 commit 封装本次改动，若上线后发现异常，直接 `git revert <v3.5.0-commit>` 并恢复 `v3.4.0` 发布指向；全程无服务端/VPS/现网手机脚本变更，零状态残留。

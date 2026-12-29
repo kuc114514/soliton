@@ -1154,7 +1154,7 @@ def cmd_share(args):
 
 def main(argv=None):
     p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share / bench")
-    p.add_argument("--version", action="version", version="windrush 3.4.0")
+    p.add_argument("--version", action="version", version="windrush 3.5.0")
     sub = p.add_subparsers(dest="cmd")
 
     ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")
