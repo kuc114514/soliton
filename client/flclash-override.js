@@ -2,8 +2,9 @@
 var MODE = "relay"; // "relay"=经前置中转 | "direct"=直连VPS
 var VPS = "__VPS_IP__";
 var PROBE_PORT = 18080;
-var CLIENT_MUX = true; // 高丢包改 false
-var SOLITON_LAMINAR = true; // Soliton Laminar 孤波层流：false 退回单池基线
+var CLIENT_MUX = "auto"; // auto: relay默认关smux(实测170vs210负优化) direct单池4槽; true/false强制
+var LAMINAR_MODE = "safe"; // Soliton Laminar 孤波层流 v3.6.3: safe=默认纯SS防负优化; laminar3=鼠象分层实验(鼠流白名单走预热池,象流直通不劫持)
+var QUIC_MODE = "allow"; // allow=不屏蔽QUIC; reject-media=仅拒流媒体域UDP443回退TCP(链式UDP黑洞时用)
 var NODES = [
   { name: "⚡ Soliton 落地", port: 9080, password: "__PASSWORD_9080__" },
   // , { name: "⚡ Soliton 出口2", port: 9081, password: "__PASSWORD_9081__" }
@@ -18,34 +19,30 @@ const main = (config) => {
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var laminar = CLIENT_MUX && SOLITON_LAMINAR;
+  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : !!CLIENT_MUX;
+  var laminar3 = LAMINAR_MODE === "laminar3";
   var generatedNames = {};
   NODES.forEach(function (n) {
     generatedNames[n.name] = 1;
     for (var k = 1; k <= 3; k++) generatedNames[n.name + " ·" + k] = 1;
+    generatedNames[n.name + " ·鼠流池"] = 1;
   });
   var original = config.proxies.filter(function (p) { return !generatedNames[p.name]; });
-  // Soliton Laminar（孤波层流）配置层：每出口 3 克隆 round-robin 轮换换血 +
-  // 每克隆 6 宽槽位（单出口 18 槽）抗大流堵小流；only-tcp 让 UDP/QUIC 原生放行。
-  // 严禁 max-streams（实测证慢）；SOLITON_LAMINAR=false 退回单池 max-connections 4。
-  var nodes = [], laminarGroups = [];
+  // Soliton Laminar v3.6.3 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通不劫持;
+  // laminar3 时首节点派生鼠流预热池(4槽h2mux,only-tcp),仅精确交互白名单经开关组入池。
+  // 宽槽位克隆经中转晚高峰实测负优化已废弃,严禁 max-streams。
+  var nodes = [], mousePoolName = null;
   NODES.forEach(function (n) {
-    if (laminar) {
-      var cloneNames = [];
-      for (var k = 1; k <= 3; k++) {
-        var cn = n.name + " ·" + k;
-        cloneNames.push(cn);
-        var cp = { name: cn, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: { enabled: true, protocol: "h2mux", "max-connections": 6, "min-streams": 1, padding: false, "only-tcp": true } };
-        if (MODE === "relay") cp["dialer-proxy"] = "🔗 前置中转";
-        nodes.push(cp);
-      }
-      laminarGroups.push({ name: n.name, type: "load-balance", strategy: "round-robin", url: MODE === "relay" ? "http://" + VPS + ":" + PROBE_PORT + "/generate_204" : "http://www.gstatic.com/generate_204", interval: 600, timeout: 3000, lazy: true, hidden: true, proxies: cloneNames });
-    } else {
-      var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: CLIENT_MUX ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true } : { enabled: false } };
-      if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
-      nodes.push(p);
-    }
+    var p = { name: n.name, type: "ss", server: VPS, port: n.port, cipher: "2022-blake3-aes-128-gcm", password: n.password, udp: true, smux: effectiveMux ? { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true } : { enabled: false } };
+    if (MODE === "relay") p["dialer-proxy"] = "🔗 前置中转";
+    nodes.push(p);
   });
+  if (laminar3 && NODES.length) {
+    var mn = NODES[0]; mousePoolName = mn.name + " ·鼠流池";
+    var mp = { name: mousePoolName, type: "ss", server: VPS, port: mn.port, cipher: "2022-blake3-aes-128-gcm", password: mn.password, udp: false, smux: { enabled: true, protocol: "h2mux", "max-connections": 4, "min-streams": 1, padding: false, "only-tcp": true } };
+    if (MODE === "relay") mp["dialer-proxy"] = "🔗 前置中转";
+    nodes.push(mp);
+  }
   // 通用多机场：过滤信息节点、跨机场重名去重、香港优先、亚太含香港、否则全部自动选池
   var INFO_PATTERN = "剩余|到期|过期|官网|套餐|流量|重置|客服|群组|公告|订阅|expire|traffic|remaining|official|website|notice";
   var infoRe = new RegExp(INFO_PATTERN, "i");
@@ -91,7 +88,8 @@ const main = (config) => {
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = { name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) };
   if (providerNames.length) { mainGroup.use = providerNames; mainGroup["exclude-filter"] = excludeFilter; }
-  var groups = [mainGroup].concat(laminarGroups);
+  var groups = [mainGroup];
+  if (laminar3 && mousePoolName) groups.push({ name: "⚡ 鼠流实验", type: "select", proxies: ["🚀 节点选择", mousePoolName] }); // 默认跟随主组零撕裂,手动切池才实验
   if (MODE === "relay") {
     var frontGroup = { name: "🔗 前置中转", type: "select", proxies: ["⚡ 自动"].concat(transitNames) };
     var autoGroup = { name: "⚡ 自动", type: "url-test", url: "http://" + VPS + ":" + PROBE_PORT + "/generate_204", interval: 180, tolerance: 40, timeout: 2500, lazy: false, hidden: true, proxies: poolNames };
@@ -161,7 +159,7 @@ const main = (config) => {
   }
   config["proxy-groups"].forEach(function (og) {
     if (!og || !og.name) return;
-    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
+    if (og.name === "🚀 节点选择" || og.name === "🔗 前置中转" || og.name === "⚡ 自动" || og.name === "⚡ 鼠流实验" || og.name === "WindRush-KeepWarm" || generatedNames[og.name]) return;
     var kind = resolveTarget(og.name, 0, {});
     groupMap[og.name] = (kind === "DIRECT" || kind === "REJECT" || kind === "PASS") ? kind : "🚀 节点选择";
   });
@@ -187,5 +185,19 @@ const main = (config) => {
     }
   }
   config["proxy-groups"] = groups;
+  // Laminar 规则幂等重建: 清历史注入,再按开关注入(白名单精确域/QUIC开关)
+  config.rules = (config.rules || []).filter(function (r) {
+    var rs = String(r);
+    return rs.indexOf(",⚡ 鼠流实验") < 0 && rs.indexOf("·鼠流池") < 0 &&
+      !(rs.indexOf("AND,((NETWORK,UDP),(DST-PORT,443),(OR,") === 0 && rs.slice(-7) === ",REJECT");
+  });
+  var head = [];
+  if (QUIC_MODE === "reject-media") head.push("AND,((NETWORK,UDP),(DST-PORT,443),(OR,((DOMAIN-SUFFIX,googlevideo.com),(DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,ytimg.com),(DOMAIN-SUFFIX,ggpht.com),(DOMAIN,youtubei.googleapis.com),(DOMAIN-SUFFIX,youtu.be)))),REJECT");
+  if (laminar3 && mousePoolName) {
+    var mouseExact = ["github.com", "api.github.com", "news.ycombinator.com", "stackoverflow.com"];
+    for (var mi = 0; mi < mouseExact.length; mi++) head.push("AND,((NETWORK,TCP),(DOMAIN," + mouseExact[mi] + ")),⚡ 鼠流实验");
+  }
+  config.rules = head.concat(config.rules);
+  if (!config.rules.some(function (r) { return String(r).indexOf("MATCH,") === 0; })) config.rules.push("MATCH,🚀 节点选择");
   return config;
 };
