@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于 Soliton 孤波 v3.6.2（Soliton Laminar 孤波层流默认启用）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
+> 适用于 Soliton 孤波 v3.6.3（Soliton Laminar 鼠象分层，默认 safe 防负优化）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 
@@ -43,7 +43,7 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 
 整段复制下来。⚠️ 脚本里含节点密码，不要发给别人、不要提交到仓库。
 
-> Soliton Laminar（孤波层流）默认启用：每出口 3 克隆轮换 + 18 宽槽位抗大流堵小流，选节点方式不变。如需退回单池，把脚本顶部 `SOLITON_LAMINAR = true` 改为 `false` 重新加载即可。
+> Soliton Laminar v3.6.3 鼠象分层：默认 `LAMINAR_MODE="safe"` 纯 SS，选节点方式不变；改 `"laminar3"` 后仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组，手动切鼠流池才实验）走预热池，视频/下载/测速直通不劫持。链式 UDP 黑洞时 `QUIC_MODE="reject-media"`。
 
 ## 第三步：导入客户端
 
