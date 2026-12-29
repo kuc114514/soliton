@@ -1,11 +1,11 @@
-// ===== 风驰 WindRush 配置区（仅修改此处） =====
+// ===== Soliton 孤波配置区（仅修改此处） =====
 var MODE = "relay"; // "relay"=经前置中转 | "direct"=直连VPS
 var VPS = "__VPS_IP__";
 var PROBE_PORT = 18080;
 var CLIENT_MUX = true; // 高丢包改 false
 var NODES = [
-  { name: "⚡ 风驰落地", port: 9080, password: "__PASSWORD_9080__" },
-  // , { name: "⚡ 风驰出口2", port: 9081, password: "__PASSWORD_9081__" }
+  { name: "⚡ Soliton 落地", port: 9080, password: "__PASSWORD_9080__" },
+  // , { name: "⚡ Soliton 出口2", port: 9081, password: "__PASSWORD_9081__" }
 ];
 // =================================================
 
@@ -62,7 +62,7 @@ const main = (config) => {
   }
   var excludeFilter = "(?i)" + INFO_PATTERN;
   // 只留两个可见组：🚀 节点选择（全部节点）+ 🔗 前置中转（⚡自动/手动）
-  // exclude-filter 只作用于 use 引用的 provider 节点，不影响 proxies 里的风驰/内联节点；
+  // exclude-filter 只作用于 use 引用的 provider 节点，不影响 proxies 里的Soliton/内联节点；
   // ⚡ 自动对 provider 不做地区 filter（看不到节点名，filter 为空会成空组），
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = { name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) };

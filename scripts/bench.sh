@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WindRush TTFB benchmark: direct vs proxy (median of N runs)
+# Soliton TTFB benchmark: direct vs proxy (median of N runs)
 # Usage: scripts/bench.sh [url] [proxy] [runs]   proxy e.g. socks5h://127.0.0.1:7890
 set -euo pipefail
 URL="${1:-https://www.google.com/generate_204}"

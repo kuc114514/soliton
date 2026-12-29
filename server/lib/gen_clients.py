@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WindRush L3: render all client configs from canonical nodes.json (stdlib only).
+"""Soliton L3: render all client configs from canonical nodes.json (stdlib only).
 
 Accepts v1.1 nodes.json (no schema_version/chain/endpoints), v1.2
 (schema_version "1.2" with chain/endpoints) and v1.3 (schema_version "1.3"
@@ -166,7 +166,7 @@ def render_clash_js(meta, is_verge):
         proxy.update(hy2_mihomo_extra(h))
         extra.append(proxy)
     extra_js = json.dumps(extra, ensure_ascii=False, indent=2)
-    return f"""// ===== 风驰 WindRush v{meta['version']} 配置区 =====
+    return f"""// ===== Soliton 孤波 v{meta['version']} 配置区 =====
 var MODE = {json.dumps(meta['mode'])};
 var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
@@ -231,7 +231,7 @@ var EXTRA = {extra_js};
   }}
   var excludeFilter = "(?i)" + INFO_PATTERN;
   // 只留两个可见组：🚀 节点选择（全部节点）+ 🔗 前置中转（⚡自动/手动）
-  // exclude-filter 只作用于 use 引用的 provider 节点，不影响 proxies 里的风驰/内联节点；
+  // exclude-filter 只作用于 use 引用的 provider 节点，不影响 proxies 里的Soliton/内联节点；
   // ⚡ 自动对 provider 不做地区 filter（看不到节点名，filter 为空会成空组），
   // url-test 测到 VPS 探针的真实延迟选最快；有 provider 且无内联节点时不放 DIRECT。
   var mainGroup = {{ name: "🚀 节点选择", type: "select", proxies: names.concat(MODE === "relay" ? ["🔗 前置中转", "DIRECT"] : ["DIRECT"]) }};
@@ -339,7 +339,7 @@ var EXTRA = {extra_js};
 
 
 def render_mihomo_yaml(meta):
-    lines = [f"# WindRush v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies", "proxies:"]
+    lines = [f"# Soliton v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies", "proxies:"]
     udp_s = "true" if meta["udp"] else "false"
     for n in meta["nodes"]:
         lines.append(f"  - name: {json.dumps(n['name'], ensure_ascii=False)}")
@@ -396,7 +396,7 @@ def render_mihomo_yaml(meta):
             lines.append(f'    ports: "{h["port_hop"]}"  # 端口跳跃，服务端需 REDIRECT 全段到 hy2 端口')
             lines.append("    hop-interval: 30")
     # 两分组（agy 设计 v3.3.1）：可见组只有 🚀 节点选择 + 🔗 前置中转；
-    # ⚡ 自动恒为前置池（relay）或风驰出口池（direct），relay 多节点另加隐藏 ⚡ 节点自动，绝不重名。
+    # ⚡ 自动恒为前置池（relay）或Soliton 出口池（direct），relay 多节点另加隐藏 ⚡ 节点自动，绝不重名。
     names = ", ".join(json.dumps(n, ensure_ascii=False) for n in all_names(meta))
     multi = len(all_names(meta)) > 1
     relay = meta["mode"] == "relay"
@@ -441,7 +441,7 @@ def render_mihomo_yaml(meta):
         final = "🚀 节点选择"
         lines += [
             "",
-            "# ===== SRS 分流片段（--srs-routing on）：国内直连、其余走风驰 =====",
+            "# ===== SRS 分流片段（--srs-routing on）：国内直连、其余走 Soliton =====",
             "# 本文件是 proxies 片段，不直接覆盖你的 rules；把下面注释行取消注释",
             "# 合并进主配置（需 geodata: geodata-mode: true 并备好 geoip/geosite 数据），",
             "# 或用 rule-providers 订阅 .mrs 规则集后把 GEOSITE/GEOIP 换成 RULE-SET。",
@@ -511,7 +511,7 @@ def render_singbox_client(meta):
              "url": probe_url(meta), "interval": "3m", "tolerance": 40},
         ] + outbounds
     doc = {
-        "_comment": f"WindRush v{meta['version']} sing-box/Nekoray/HomeProxy outbounds "
+        "_comment": f"Soliton v{meta['version']} sing-box/Nekoray/HomeProxy outbounds "
                     "(relay mode: define your transit outbound with tag 'transit-select')",
         "outbounds": outbounds,
     }
@@ -559,7 +559,7 @@ def render_surge(meta):
     probe_url = f"http://{fmt_host_url(meta['host'])}:{meta['probe_port']}{meta['probe_path']}"
     udp_s = "true" if meta["udp"] else "false"
     lines = [
-        f"# WindRush v{meta['version']} Surge 5+ 片段（注：Surge 不支持 h2mux，仍享受内核调优与 204 真实 RTT 优选）",
+        f"# Soliton v{meta['version']} Surge 5+ 片段（注：Surge 不支持 h2mux，仍享受内核调优与 204 真实 RTT 优选）",
     ] + ([extra_note(meta).rstrip("\n")] if extra_note(meta) else []) + [
         "[Proxy]",
     ]
@@ -581,7 +581,7 @@ def render_surge(meta):
 
 def render_shadowrocket(meta, uris):
     lines = [
-        f"# WindRush v{meta['version']} Shadowrocket（注：不支持 h2mux；relay 链式需在 App 内手动给节点设置转发）",
+        f"# Soliton v{meta['version']} Shadowrocket（注：不支持 h2mux；relay 链式需在 App 内手动给节点设置转发）",
         "# 逐条复制下面链接导入（ss:// / vless:// Reality / hysteria2://），或用 sub-base64.txt 订阅导入：",
     ]
     lines += uris
@@ -590,7 +590,7 @@ def render_shadowrocket(meta, uris):
 
 def render_loon(meta):
     udp_s = "true" if meta["udp"] else "false"
-    lines = [f"# WindRush v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）"]
+    lines = [f"# Soliton v{meta['version']} Loon 片段（注：Loon 不支持 h2mux）"]
     if extra_note(meta):
         lines.append(extra_note(meta).rstrip("\n"))
     lines.append("[Proxy]")
@@ -601,13 +601,13 @@ def render_loon(meta):
         )
     names = ", ".join(n["name"] for n in meta["nodes"])
     if names:
-        lines += ["", "[Proxy Group]", f"⚡ 风驰 = select, {names}"]
+        lines += ["", "[Proxy Group]", f"⚡ Soliton = select, {names}"]
     return "\n".join(lines) + "\n"
 
 
 def render_qx(meta):
     return (
-        f"# WindRush v{meta['version']} Quantumult X 说明\n"
+        f"# Soliton v{meta['version']} Quantumult X 说明\n"
         "# [注意] Quantumult X 当前不支持 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 与 h2mux。\n"
         "# Trojan 兼容入口已明确不做（协议层近天花板，理由见 README 路线图）；iOS 上请改用 Shadowrocket / Surge / Stash / Sing-box。\n"
         + extra_note(meta)

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# 风驰 WindRush v3.2.0 一键接入（直连优先 · 自动探测 · 无损并行）:
-#   直连优先向导: curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
-#   只读体检:     curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash -s -- --detect-only
-#   非 root:      curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
+# Soliton 孤波（原风驰 WindRush）一键接入（直连优先 · 自动探测 · 无损并行）:
+#   直连优先向导: curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | sudo bash
+#   只读体检:     curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | sudo bash -s -- --detect-only
+#   非 root:      curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | bash
 set -euo pipefail
 
-REPO="${WINDRUSH_REPO:-https://github.com/kuc114514/windrush.git}"
-TARBALL="${WINDRUSH_TARBALL:-https://github.com/kuc114514/windrush/archive/refs/heads/main.tar.gz}"
+REPO="${SOLITON_REPO:-${WINDRUSH_REPO:-https://github.com/kuc114514/soliton.git}}"
+TARBALL="${SOLITON_TARBALL:-${WINDRUSH_TARBALL:-https://github.com/kuc114514/soliton/archive/refs/heads/main.tar.gz}}"
 if [ "$(id -u)" = "0" ]; then
-  DIR="${WINDRUSH_SRC:-/opt/windrush-src}"
+  DIR="${SOLITON_SRC:-${WINDRUSH_SRC:-/opt/soliton-src}}"
 else
-  DIR="${WINDRUSH_SRC:-$HOME/.local/share/windrush-src}"
+  DIR="${SOLITON_SRC:-${WINDRUSH_SRC:-$HOME/.local/share/soliton-src}}"
   echo "[INFO] 非 root 用户，使用用户态目录: $DIR（自动跳过内核调优）"
 fi
 
@@ -33,7 +33,7 @@ else
     else
       echo "[ERR] 缺少 git/curl/wget，无法下载源码"; exit 1
     fi
-    mv "$tmp"/windrush-* "$DIR"
+    mv "$tmp"/soliton-* "$DIR" 2>/dev/null || mv "$tmp"/windrush-* "$DIR"
   fi
 fi
 
@@ -46,7 +46,7 @@ for _arg in "$@"; do
 done
 
 if [ -r /dev/tty ] && [ "$has_mode_or_detect" = "0" ]; then
-  echo "[INFO] WindRush v3.2.0 默认向导顺序：1) 直连加速（默认） > 2) 中转提速 > 3) 住宅出口（绝不修改已有节点配置）"
+  echo "[INFO] Soliton 默认向导顺序：1) 直连加速（默认） > 2) 中转提速 > 3) 住宅出口（绝不修改已有节点配置）"
   exec bash "$DIR/server/install.sh" --interactive --mode auto "$@" < /dev/tty
 elif [ -r /dev/tty ]; then
   exec bash "$DIR/server/install.sh" "$@" < /dev/tty

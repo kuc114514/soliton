@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate desensitized, reproducible SVG doc assets for WindRush.
+"""Generate desensitized, reproducible SVG doc assets for Soliton.
 
 Fixed mock fixture only: RFC 5737 example IPs (203.0.113.10), example.com,
 no real hosts/passwords. Usage:
@@ -16,9 +16,9 @@ ASSETS = os.path.join(ROOT, "docs", "assets")
 
 PANELS = {
     "wizard-demo.svg": (
-        "风驰 WindRush v3.1 接入向导（演示数据）",
+        "Soliton 孤波 v3.1 接入向导（演示数据）",
         [
-            "$ curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash",
+            "$ curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | sudo bash",
             "── WindRush v3.1 只读环境探测（零凭据读取） ──",
             "  主机角色  : vps",
             "  内核能力  : 6.1.0 | virt=kvm | sysctl=True | BBR=True | fq=True",
@@ -38,7 +38,7 @@ PANELS = {
         [
             "$ windrush bench --save before.json   # 部署前基线",
             "$ windrush bench --compare before.json  # 部署后对比",
-            "── WindRush bench（冷=新连接 热=复用连接，p50/p95 ms）──",
+            "── Soliton bench（冷=新连接 热=复用连接，p50/p95 ms）──",
             "  https://www.gstatic.com/generate_204",
             "    冷 TTFB p50=210.4 p95=260.1 | 热 TTFB p50=95.2 p95=120.7",
             "    DNS p50=8.1 TCP p50=142.0 TLS p50=48.3 | 失败 0",
@@ -48,7 +48,7 @@ PANELS = {
         ],
     ),
     "architecture.svg": (
-        "风驰 WindRush 架构（直连 > 中转 > 指定IP）",
+        "Soliton 孤波 架构（直连 > 中转 > 指定IP）",
         [
             "客户端 (FlClash/Verge/Mihomo/sing-box/Surge/...)",
             "   │  连接复用 h2mux：握手只付一次",

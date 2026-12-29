@@ -1,0 +1,62 @@
+**结论：FAIL**
+
+整体结构（自有 16 节点命名与旧名过滤、`flagRe` 代理对匹配、去重框架、引用跟随思路）是对的，但代码里有 **4 个实质性 Bug**（线上真实机场订阅或碰撞场景会直接踩中），修完并补测后再审。
+
+---
+
+### 必须修项（Blocker）
+
+#### 1. `noiseRe` 会吞掉噪声词前紧贴的汉字，导致无分隔符节点大面积漏识别；`ID` 去噪会切坏 `Madrid`
+- **位置**：`noiseRe` 与 `flagFor` 的 `.replace(...)` 链
+- **原因**：
+  - `noiseRe` 前缀是消费分组 `(?:^|[^A-Za-z])`，直接 `.replace(noiseRe, " ")` 会把紧挨噪声词前的一个非英文字母（汉字）一并删掉。
+  - `/ID[:#\-_]?\d+/gi` 缺少前边界，会吃掉英文词尾的 `id` + 数字。
+- **直接复现**：
+  - `"香港IEPL"` → `"香 "` → 漏识别（返回 `""`）
+  - `"新加坡CN2"` → `"新加 "` → 漏识别
+  - `"深港IEPL"` → `"深 "` → 漏识别
+  - `"东京VIP"` / `"洛杉矶CN2"` / `"英国BGP"` / `"德国NAT"` → 全部漏识别
+  - `"Madrid01"` → `"Madr "` → 西班牙漏识别
+- **修复**：改为捕获前边界并回填 `"$1 "`：
+  ```js
+  var noiseRe = /(^|[^A-Za-z])(?:CN2(?:\s*GIA)?|IEPL|IPLC|...|OPENAI)(?=$|[^A-Za-z])/gi;
+  var s = nm.replace(noiseRe, "$1 ")
+    .replace(/\d+(\.\d+)?\s*[KMGT]?B/gi, " ")
+    .replace(/(^|[^A-Za-z])NO\.\s*\d+/gi, "$1 ")
+    .replace(/(^|[^A-Za-z])ID[:#\-_]?\d+/gi, "$1 ");
+  ```
+
+#### 2. `🇨🇳` 在 Tier 1 劫持"国内入口城市 + 英文代码"中转节点
+- **位置**：`REGIONS` 末行 `🇨🇳` 与 Tier 1 循环
+- **原因**：Tier 1 会跑完所有 57 行（含 `🇨🇳` 的 `北京|上海|广州|深圳|杭州|成都|南京`）后才进入 Tier 2。
+- **直接复现**：真实机场非常常见的中转命名 `"深圳-HK-01"`、`"上海-JP-01"`、`"广州-SG-01"`、`"北京-US-01"`、`"杭州-TW-01"` 都会在 Tier 1 先命中 `🇨🇳`，永远到不了 Tier 2，全部错标成 `🇨🇳`。
+- **修复**：把 `🇨🇳` 从主循环中拆出来，等其他 56 个地区跑完 Tier 1 → Tier 2a → Tier 2b → Tier 3 均未命中后，最后再对 `🇨🇳` 做兜底匹配。
+
+#### 3. `renameMap` 在重名/碰撞场景会污染映射，且 `proxy-groups` 映射可能二次改名破坏新建组
+- **位置**：`if (newName !== nm && !renameMap[nm])` 与 `config["proxy-groups"].forEach(...)`
+- **两个触发路径**：
+  - **路径 A（同名不加旗节点）**：订阅里有两条 `"🇭🇰 香港 01"`（或两条 `"CustomNode"`）。第 1 条 `newName === nm`，未写 `renameMap`；第 2 条碰撞改名为 `"🇭🇰 香港 01 #2"` 时 `!renameMap[nm]` 仍成立，写入 `renameMap["🇭🇰 香港 01"] = "🇭🇰 香港 01 #2"`。结果指向第 1 条节点的 `dialer-proxy`、规则、策略组全被错改到 `#2`。
+  - **路径 B（无旗与有旗同名且无旗在前）**：节点顺序为 `["HK-01", "🇭🇰 HK-01"]`，得到 `renameMap["HK-01"] = "🇭🇰 HK-01"` 且 `renameMap["🇭🇰 HK-01"] = "🇭🇰 HK-01 #2"`。如果第 245 行执行 `.forEach` 时 `config["proxy-groups"]` 已经包含脚本用 `newName` 新建的策略组（diff 省略了中间段，需确认），组内原本正确的 `"🇭🇰 HK-01"` 会被**二次映射**成 `"🇭🇰 HK-01 #2"`，导致组内出现两个 `"🇭🇰 HK-01 #2"` 且 `"🇭🇰 HK-01"` 丢失。
+- **修复**：
+  1. 用 `seen = Object.create(null)`、`renameMap = Object.create(null)`、`firstSeenOld = Object.create(null)`；每次遇到 `nm` 时：
+     ```js
+     if (!firstSeenOld[nm]) {
+       firstSeenOld[nm] = 1;
+       if (newName !== nm) { renameMap[nm] = newName; }
+     }
+     ```
+     保证同名节点中只有第 1 条确实改名时才建立 `renameMap`，后续碰撞出来的 `#2` 绝不劫持原名。
+  2. `config["proxy-groups"].forEach(...)` **只对保留的原订阅策略组执行**，严禁对脚本自己用 `transitNames` / `hkNames` / `nearNames` 新建的策略组再跑 `renameMap`。
+
+#### 4. Double-run 幂等性在"新增识别词但 `hkRe`/`nearRe` 未覆盖"的节点上会破坏
+- **位置**：`var isHk = hkRe.test(nm), isNear = nearRe.test(nm);`
+- **原因**：`flagFor` 支持 `NRT` / `SIN` / `TPE` / `ICN` / `福冈` / `釜山` / `Kowloon` 等，但 `hkRe` / `nearRe` 不包含它们，却包含 `🇭🇰🇯🇵🇸🇬🇹🇼🇰🇷`。
+- **直接复现**：对 `"NRT-01"`（或 `"SIN-01"` / `"TPE-01"` / `"釜山 01"`）跑两遍：
+  - 第 1 遍：原名不中 `nearRe` → 不进 `nearNames`，输出名变为 `"🇯🇵 NRT-01"`。
+  - 第 2 遍：输入已带 `🇯🇵` → 命中 `nearRe` → 进入 `nearNames`，两次输出的策略组 JSON 不一致。
+- **修复**：分池同时参考 `flag`（或直接对 `newName` 测 `hkRe` / `nearRe`），例如：
+  ```js
+  var isHk = hkRe.test(nm) || flag === "🇭🇰";
+  var isNear = nearRe.test(nm) || flag === "🇯🇵" || flag === "🇸🇬" || flag === "🇹🇼" || flag === "🇰🇷";
+  ```
+error: interrupted

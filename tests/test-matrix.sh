@@ -856,7 +856,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "windrush --version is 3.6.0" bash -c "./server/windrush --version | grep -q '3.6.0'"
+check "soliton --version is 3.6.1" bash -c "./server/windrush --version | grep -q '3.6.1'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1196,7 +1196,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.6.0" bash -c "[ \"\$(cat VERSION)\" = 3.6.0 ]"
+check "VERSION is 3.6.1" bash -c "[ \"\$(cat VERSION)\" = 3.6.1 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1282,7 +1282,7 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   const auto=grp(out,"⚡ 自动");
   assert.strictEqual(auto.tolerance,100); assert.strictEqual(auto.interval,300); assert.strictEqual(auto.lazy,true);
   assert.strictEqual(auto["max-failed-times"],2);
-  const node=out.proxies.find(p=>p.name==="⚡ 风驰落地");
+  const node=out.proxies.find(p=>p.name==="⚡ Soliton 落地");
   assert.strictEqual(node.smux["max-streams"],4);
   assert.ok(!("max-connections" in node.smux));
   assert.strictEqual(out.rules[0],"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");

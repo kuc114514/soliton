@@ -5,7 +5,7 @@
   .mono { fill: #e6edf3; font: 16px ui-monospace, Menlo, Consolas, monospace; white-space: pre; }
 </style>
 <rect class="bg" width="980" height="400" rx="14"/>
-<text x="28" y="40" class="title">风驰 WindRush 架构（直连 &gt; 中转 &gt; 指定IP）</text>
+<text x="28" y="40" class="title">Soliton 孤波 架构（直连 &gt; 中转 &gt; 指定IP）</text>
 <text x="28" y="78" class="mono">客户端 (FlClash/Verge/Mihomo/sing-box/Surge/...)</text>
 <text x="28" y="104" class="mono">   │  连接复用 h2mux：握手只付一次</text>
 <text x="28" y="130" class="mono">   ▼</text>

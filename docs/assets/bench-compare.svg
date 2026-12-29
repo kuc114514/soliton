@@ -8,7 +8,7 @@
 <text x="28" y="40" class="title">windrush bench 前后对比（演示数据）</text>
 <text x="28" y="78" class="mono">$ windrush bench --save before.json   # 部署前基线</text>
 <text x="28" y="104" class="mono">$ windrush bench --compare before.json  # 部署后对比</text>
-<text x="28" y="130" class="mono">── WindRush bench（冷=新连接 热=复用连接，p50/p95 ms）──</text>
+<text x="28" y="130" class="mono">── Soliton bench（冷=新连接 热=复用连接，p50/p95 ms）──</text>
 <text x="28" y="156" class="mono">  https://www.gstatic.com/generate_204</text>
 <text x="28" y="182" class="mono">    冷 TTFB p50=210.4 p95=260.1 | 热 TTFB p50=95.2 p95=120.7</text>
 <text x="28" y="208" class="mono">    DNS p50=8.1 TCP p50=142.0 TLS p50=48.3 | 失败 0</text>

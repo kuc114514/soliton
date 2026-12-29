@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 风驰 WindRush installer v3.1: modular orchestrator (direct-first, read-only detect, non-destructive)
+# Soliton 孤波 installer（原风驰 WindRush） v3.1: modular orchestrator (direct-first, read-only detect, non-destructive)
 #   L0 detect -> L0.5 planner -> L1 pkg/kernel/service -> L2 sing-box -> L3 all-client generation
 # Modes: auto (direct-first) | direct | relay | egress | router | kernel-only
 set -euo pipefail
@@ -52,7 +52,7 @@ DRY_RUN=0; INTERACTIVE=0; KEEP=0; ASSUME_YES=0; PROFILE_FILE=""; SAVE_PROFILE=""
 
 usage() {
   cat <<EOF
-风驰 WindRush v$VERSION installer
+Soliton 孤波 v$VERSION installer
 Usage: bash server/install.sh [--mode auto|direct|relay|egress|router|kernel-only] [options]
   --detect-only          read-only environment & existing-node audit (zero credentials, touches nothing)
   --json                 with --detect-only, emit sanitized JSON EnvironmentProfile
@@ -285,7 +285,7 @@ keys = ["mode","base_port","count","protocols","egress_mode","client_mux",
 prof = dict(zip(keys, sys.argv[2:]))
 for k in ("base_port","count","reality_port","hy2_port","probe_port"):
     prof[k] = int(prof[k])
-prof["_note"] = "WindRush desensitized profile: no credentials, safe to copy for migration"
+prof["_note"] = "Soliton desensitized profile: no credentials, safe to copy for migration"
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(prof, f, ensure_ascii=False, indent=2)
 PYEOF
@@ -307,7 +307,7 @@ export DRY_RUN
 wr_detect_env
 
 if [ "$INTERACTIVE" = "1" ]; then
-  echo "== 风驰 WindRush v$VERSION 接入向导（直连优先 · 无损并行） =="
+  echo "== Soliton 孤波 v$VERSION 接入向导（直连优先 · 无损并行） =="
   wr_print_env_summary
   python3 "$SCRIPT_DIR/lib/detector.py" --detect-only ${FIXTURE_FILE:+--fixture "$FIXTURE_FILE"} || true
   echo "模式（直连优先，绝不修改已有节点配置）:"
@@ -518,10 +518,11 @@ echo "$VERSION" > "$WR_CONF_DIR/VERSION"
 write_config_env "$WR_CONF_DIR/config.env"
 mkdir -p "$WR_BIN_DIR"
 install -m 755 "$SCRIPT_DIR/windrush" "$WR_BIN_DIR/windrush"
+ln -sf windrush "$WR_BIN_DIR/soliton" 2>/dev/null || cp "$SCRIPT_DIR/windrush" "$WR_BIN_DIR/soliton"
 wr_install_services "$WR_SINGBOX_BIN" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
 
 echo
-echo "== 风驰 WindRush v$VERSION 安装完成 (mode=$MODE init=$WR_INIT) =="
+echo "== Soliton 孤波 v$VERSION 安装完成 (mode=$MODE init=$WR_INIT) =="
 echo "凭据(勿外发): $WR_CONF_DIR/credentials.txt"
 echo "客户端配置(已填好地址密码, 按你的客户端拿): $WR_CONF_DIR/client/"
 ls "$WR_CONF_DIR/client" | sed 's/^/  /'
@@ -535,5 +536,5 @@ if command -v qrencode >/dev/null 2>&1 && [ -f "$WR_CONF_DIR/client/uris.txt" ];
   echo "首节点二维码(手机扫码导入):"
   head -n1 "$WR_CONF_DIR/client/uris.txt" | qrencode -t ANSIUTF8 || true
 fi
-echo "体检: windrush status   多入口: windrush check   一次性扫码导入: windrush share"
+echo "体检: soliton status（windrush 旧命令兼容）   多入口: windrush check   一次性扫码导入: windrush share"
 echo "回滚: bash server/uninstall.sh   恢复备份: bash server/uninstall.sh --restore $BACKUP"

@@ -3,6 +3,12 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.6.1 — 改名 Soliton 孤波
+
+- 项目由「风驰 WindRush」改名 **Soliton 孤波**（Chen 2026-12-29 选定）：孤立波穿越拥堵介质不畸变、不失速。仓库迁至 `github.com/kuc114514/soliton`，旧 `windrush` 地址由 GitHub 自动重定向，旧一键命令继续可用。
+- README/QUICKSTART/VERSIONING/get.sh/客户端模板/生成器横幅全局同步新名与新仓库地址；`get.sh` 新增 `SOLITON_*` 环境变量（优先于 `WINDRUSH_*` 旧变量）。
+- 兼容不破坏：`WINDRUSH_*` 变量、`/etc/windrush/` 配置目录、`windrush` CLI/服务名保留，新增 `soliton` CLI 别名；版本号小步 3.6.0→3.6.1，不跳版。
+
 ## v3.6.0 — 核心审计整治版
 
 Chen 批评「方案有很多问题，要解决这些问题而不是改莫名其妙的」+ DeepSeek 指出持续 TCP 对话越用越卡。agy 全面审计（docs/agy-core-audit.txt）后 P0 五项落地，砍边缘项：

@@ -1,14 +1,18 @@
 <div align="center">
 
-# 风驰 WindRush
+# Soliton 孤波
 
-**砍掉多余握手，把延迟还给每一跳。**
+> **改名说明（v3.6.1）**：本项目原名「风驰 WindRush」，2026-12-29 起改名 **Soliton 孤波**——孤立波穿越拥堵介质不畸变、不失速，正是晚高峰抗劣化的隐喻。仓库已迁至 [github.com/kuc114514/soliton](https://github.com/kuc114514/soliton)；旧地址 `github.com/kuc114514/windrush` 由 GitHub 自动重定向到新仓库，旧一键命令/旧链接继续可用。为不破坏已装用户，`WINDRUSH_*` 环境变量、`/etc/windrush/` 配置目录、`windrush` CLI 与服务名保留兼容（新增 `soliton` CLI 别名与 `SOLITON_*` 变量优先），后续小步迭代逐步迁移，不跳版。
 
-面向自建 VPS 与链式代理的轻量级低延迟加速套件：Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针。
-不换机场、不换落地、不动原节点，一套脚本覆盖所有用户：**直连加速（优先）/ 中转提速 / 指定IP·住宅出口 / 软路由 / 纯内核调优**，自动探测已有节点无损接入。
+**白天谁都快，晚高峰不卡才算数。**
+*Any tunnel is fast at noon. Staying fast through peak-hour congestion is what counts.*
+
+**核心杀器 · 抗劣化引擎（3.x 小步迭代中）**：面向通用直连用户，专治直连 VPS 晚高峰越用越卡、TCP 套 TCP 队头阻塞、半死假活、无故断流。实时采集 RTT / 抖动 / 丢包 / 新流首包算劣化指数，同节点连接换血、UDP 限速切 TCP 兜底、拥塞去复用降级、快速判死恢复（不靠换前置/堆线路）。原型与实测见 [v4/](v4/)（目录名为内部代号，非版本号），随 v3.6 之后的小步版本逐步落地，扎实再发，不跳版、不凑版本。
+
+**全覆盖底座（v3.6.1 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.6.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.6.1-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -75,7 +79,7 @@ flowchart LR
         T1["中转节点 A / 自有入口"]
         T2["中转节点 B"]
     end
-    subgraph VPS["自有 VPS (WindRush + 内核调优)"]
+    subgraph VPS["自有 VPS (Soliton + 内核调优)"]
         SB["sing-box SS2022 + h2mux<br/>:9080 直出 / :9081+ 回环"]
         P204["probe204 :18080/generate_204 固定路径"]
         LOOP["原有本地出口 127.0.0.1:8081+<br/>(如住宅出口)"]
@@ -96,7 +100,7 @@ flowchart LR
 
 同一链路、同一出口、同一目标，TTFB（首字节时间）：
 
-| 链路类型 | 优化前 | 优化后（WindRush） | 降幅参考 |
+| 链路类型 | 优化前 | 优化后（Soliton） | 降幅参考 |
 |---|---|---|---|
 | **VPS 落地**（经中转） | `0.39 – 0.42 s` | `≈ 0.21 s` | 约 `-48%` |
 | **住宅出口**（经 VPS 回环） | `2.08 – 2.33 s` | `1.47 – 1.55 s` | 约 `-30% ~ -33%` |
@@ -108,7 +112,7 @@ flowchart LR
 ### 1. 服务端一条命令（全 Linux 发行版，root / 非 root 均可）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | sudo bash
 ```
 
 启动先打印环境体检单（发行版/虚拟化/内核 BBR/Init/权限/IPv4-IPv6/NAT），向导只问 2~3 个问题，其余全自动：备份 → 内核调优（无权限自动降级不中断）→ 装 sing-box → 生成密码 → 起服务（systemd/OpenRC/用户态）→ **一次生成全部客户端配置**。OpenVZ/LXC/容器/老内核/无 root/IPv6-only/NAT 端口映射均自适应。
@@ -116,13 +120,13 @@ curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | su
 非 root 用户态安装（跳过内核调优，应用层加速照常）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kuc114514/windrush/main/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kuc114514/soliton/main/get.sh | bash
 ```
 
 非交互（脚本化部署）：
 
 ```bash
-git clone https://github.com/kuc114514/windrush.git && cd windrush
+git clone https://github.com/kuc114514/soliton.git && cd soliton
 sudo bash server/install.sh --mode relay          # 中转+多出口回环（默认，含204探针）
 sudo bash server/install.sh --mode direct         # 直连单节点（不启探针）
 sudo bash server/install.sh --mode kernel-only    # 仅内核调优
@@ -184,7 +188,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | Quantumult X | `qx.conf` | ❌ | 不支持 SS2022，文件内明说；Trojan 兼容入口已明确不做 |
 | 通用订阅 | `sub-base64.txt` | 视客户端 | 节点列表 |
 
-FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，只看两个组：🚀 节点选择选风驰节点（relay 默认经 🔗 前置中转的 ⚡ 自动优选到 VPS 最快的前置，也可在 🔗 前置中转里手动指定前置）；direct 直接在 🚀 节点选择里选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
+FlClash：把 `flclash-override.js` 复制到 **配置 → 覆写脚本**，只看两个组：🚀 节点选择选 Soliton 节点（relay 默认经 🔗 前置中转的 ⚡ 自动优选到 VPS 最快的前置，也可在 🔗 前置中转里手动指定前置）；direct 直接在 🚀 节点选择里选节点。装有 `qrencode` 时安装结束会打印首节点二维码，手机扫码导入。详细图文见 [接入向导](docs/QUICKSTART.md)。
 
 测速对比：`bash scripts/bench.sh https://www.google.com/generate_204 socks5h://127.0.0.1:7890`（直连 vs 代理 TTFB 中位数）。
 
@@ -204,7 +208,7 @@ sudo bash server/install.sh --mode relay --count 3 \
 # 单落地也可以直接传：--remote-target 'ss2022://...@host:443#jp-1'
 ```
 
-多落地默认 `urltest`（每 3 分钟测速、自动切最快、挂了自动故障切换）；`--outbound-strategy selector` 则固定用第一个。`--keep-local-direct` 让首入口（⚡ 风驰落地）保持本机直连、其余入口走链式；直连永不进 urltest 组（否则直连延迟最低会把流量全吸走）。防环路路由自动生成（私有段、远端 IP/域名直连）。远程密码只写进 `sing-box.json`（600），不会出现在 `nodes.json`、`config.env` 或任何日志里。
+多落地默认 `urltest`（每 3 分钟测速、自动切最快、挂了自动故障切换）；`--outbound-strategy selector` 则固定用第一个。`--keep-local-direct` 让首入口（⚡ Soliton 落地）保持本机直连、其余入口走链式；直连永不进 urltest 组（否则直连延迟最低会把流量全吸走）。防环路路由自动生成（私有段、远端 IP/域名直连）。远程密码只写进 `sing-box.json`（600），不会出现在 `nodes.json`、`config.env` 或任何日志里。
 
 ### 4. 运维体检与一次性扫码（v1.2 `windrush` CLI）
 
@@ -220,7 +224,7 @@ windrush share --local-only --port 18080   # 最安全：本地 ssh -L 18080:127
 
 定时巡检一行接 cron 告警：`*/10 * * * * windrush status --json >/dev/null || echo windrush unhealthy | mail -s alert you@example.com`（降级退出码 2、故障 1，按需区分）。
 
-`windrush share` 安全边界（明说）：256-bit 一次性 token、默认 180 秒过期（硬上限 600 秒）、成功拉取后立即销毁、错误请求 10 次自毁、不落日志、内容只在内存生成；但传输是**短时明文 HTTP**（自签 TLS 会被手机客户端拒收），token 本身就是钥匙——不要把 URL 发到公开渠道，介意就用 `--local-only` + `ssh -L`。WindRush 不会替你改防火墙规则：公网拉取需自己放行所用端口。二维码依赖系统 `qrencode`，没有时只打印 URL 并明说（不假装有码）。
+`windrush share` 安全边界（明说）：256-bit 一次性 token、默认 180 秒过期（硬上限 600 秒）、成功拉取后立即销毁、错误请求 10 次自毁、不落日志、内容只在内存生成；但传输是**短时明文 HTTP**（自签 TLS 会被手机客户端拒收），token 本身就是钥匙——不要把 URL 发到公开渠道，介意就用 `--local-only` + `ssh -L`。Soliton 不会替你改防火墙规则：公网拉取需自己放行所用端口。二维码依赖系统 `qrencode`，没有时只打印 URL 并明说（不假装有码）。
 
 ### 5. 多协议：SS2022 + Reality + Hysteria2（v1.3）
 
@@ -249,7 +253,7 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 
 - **brutal 带宽标定**：`--hy2-up-mbps/--hy2-down-mbps` 是**客户端视角**的真实上/下行（服务端入站自动互换写入）。brutal 按标定值恒定发包、不看丢包退让：**填真实带宽的 80–90%**，填虚高会过量发包、队列溢出，**反而降速甚至断流**；拿不准就宁可填低或不填（不填走 BBR 自动）。带宽随网络变化（换 Wi-Fi/流量）时标定会失准，这是 brutal 的固有取舍。
 - **端口跳跃**：`--hy2-port-hop 20000-30000` 让客户端在段内轮换 UDP 端口（抗单端口 QoS/封堵）。客户端 mihomo `ports`、sing-box `server_ports`、URI `host:443,20000-30000` 自动写入；服务端生成 `hy2-port-hop.sh`（iptables 优先、nft 兜底，`apply|rollback`），安装时 root 且有 iptables/nft 就自动 apply 并打印回滚命令，无权限/无工具则**明说跳过**并给手动命令（绝不假装生效）。注意：安全组要放行**整个 UDP 段**；规则**不跨重启持久化**，重启后重跑 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；卸载时自动 rollback。跳跃段与 SS2022 UDP 端口段重叠会被拒绝（REDIRECT 会偷走 SS2022 的 UDP 流量）。
-- **SRS 分流 + DNS 冷启动**（`--srs-routing on`，默认关）：sing-box 客户端生成 `route.rule_set`（geosite-cn/geoip-cn 远程 SRS，国内直连、其余走风驰优选组）+ `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google`，可改成你自己的解析器；国内域名走本地 DNS）。国内流量不再绕道 VPS、DNS 不再冷启动等解析。需 sing-box ≥ 1.12 的 dns 格式；规则集经代理下载（`download_detour`），首次启动需能连上代理。mihomo 文件内附 GEOSITE/GEOIP 规则片段（注释形式，取消注释合并进主配置，需备 geodata），不直接覆盖你现有 rules。FlClash/Verge 覆写脚本不注入分流（保持只管节点）。
+- **SRS 分流 + DNS 冷启动**（`--srs-routing on`，默认关）：sing-box 客户端生成 `route.rule_set`（geosite-cn/geoip-cn 远程 SRS，国内直连、其余走 Soliton 优选组）+ `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google`，可改成你自己的解析器；国内域名走本地 DNS）。国内流量不再绕道 VPS、DNS 不再冷启动等解析。需 sing-box ≥ 1.12 的 dns 格式；规则集经代理下载（`download_detour`），首次启动需能连上代理。mihomo 文件内附 GEOSITE/GEOIP 规则片段（注释形式，取消注释合并进主配置，需备 geodata），不直接覆盖你现有 rules。FlClash/Verge 覆写脚本不注入分流（保持只管节点）。
 - **高丢包关 mux**：mux 复用一条 TCP 承载所有流，丢一个包整条连接队头阻塞。高丢包线路 `--client-mux off`（客户端 smux/multiplex 关闭）+ `--remote-mux off`（链式段同样关），每请求独立连接、互不拖累；低丢包线路保持开，握手复用收益更大。
 
 ## 自测是否真提速（v3.1 bench）
@@ -320,7 +324,7 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 
 <details>
 <summary><strong>会不会影响我原来的节点？</strong></summary>
-不会。WindRush 是独立端口独立服务，原节点全程不动，客户端切回即回滚。
+不会。Soliton 是独立端口独立服务，原节点全程不动，客户端切回即回滚。
 </details>
 
 ## 免责声明与许可

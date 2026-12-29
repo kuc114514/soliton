@@ -1,0 +1,124 @@
+收到定位纠正，记牢了：**风驰 = 网络代理加速项目（sing-box SS2022 + mux 连接复用 + 内核调优，机场中转到自有 VPS）**，核心卖点是**抗劣化引擎**，底座是**全覆盖部署与调优工具**；v4 不急发版，先把引擎 MVP 跑实、数据跑硬再合并。
+
+以下是 **v4 第一步可落地设计**（不魔改 sing-box 源码，以外置轻量守护进程 `fengchi-guard` + sing-box Clash API / 本地多槽位出站池实现，低侵入、易回滚）。
+
+---
+
+### 一、抗劣化引擎最小原型（`fengchi-guard` MVP）
+
+#### 1. 架构落点（与 sing-box 衔接）
+- **双/多槽位出站池（Slot Pool）**：在 sing-box 配置中为同一条「中转 → 自有 VPS」落地预置 2~3 个逻辑出站槽位（如 `vps-slot-a`、`vps-slot-b`、`vps-direct-nomux`），共用或分端口指向同一自有 VPS，通过一个 `selector` 出站（`active-tunnel`）承载流量。
+  - `slot-a / slot-b`：SS2022 + **有界 mux**（如 h2mux/smux 限制单连接最大流数 `max_streams` + `max_connections`，开启 `padding` 防特征），轮换时切换槽位并关闭旧连接池，避免单条长 TCP 隧道被限速或 HoL 拖死。
+  - `slot-nomux`：SS2022 **无复用直连模式**（作为高丢包/HoL 严重时的降级保底通道，规避 TCP-over-TCP 队头阻塞）。
+- **控制面**：守护进程 `fengchi-guard`（Go 或单文件 Python/Shell+Go，建议 Go 单二进制低开销）通过 sing-box 本地 Clash API（`127.0.0.1:9090`）切换 `selector` 并主动 `DELETE /connections` 清理半死连接。
+
+#### 2. 网络信号采集（低开销，周期 5s~10s）
+通过当前激活槽位（走代理本地端口）向自有 VPS 上的轻量探针端点（如 Nginx/Caddy 暴露的 `/ping` 204 端点，或专用 UDP/TCP echo）发起探测，维护 **60 秒滑动窗口（最近 12 个样本）**：
+
+| 信号 | 采集方式 | 说明 |
+| :--- | :--- | :--- |
+| **RTT（延迟）** | 复用连接内的 TCP/HTTP 往返耗时（ms） | 取滑动窗口中位数 `RTT_med` 与基准 `RTT_base`（冷启动前 5 分钟 P20） |
+| **Jitter（抖动）** | 相邻样本 RTT 差的绝对值均值 `mean(|RTT_i - RTT_{i-1}|)` | 提前捕捉晚高峰拥塞征兆，比纯丢包更早 |
+| **Loss（丢包/失败率）** | 窗口内探测超时（默认 >2500ms）或非 204 的比例 | 区分偶发抖动与真丢包 |
+| **TTFB（首包耗时）** | **新建独立流**请求 `/ping` 到收到首字节时间（ms） | 专门抓 **TCP-over-TCP 队头阻塞** 和 **mux 隧道拥堵**（老连接 ping 正常但新流卡死） |
+| **黑洞判定（Silent Drop）** | 连续 `N=3` 次探测超时，或有活跃连接数 >0 但下行流量连续 10s 为 0 且探针失败 | 抓「半死假活」 |
+
+#### 3. 劣化指数（Degradation Index, DI ∈ [0, 100]）
+为避免不同线路延迟绝对值差异，全部相对**本线路基线**归一化，再加权求和：
+
+$$DI = \text{clamp}\Big(100 \times (0.35 \cdot S_{\text{loss}} + 0.30 \cdot S_{\text{ttfb}} + 0.20 \cdot S_{\text{jitter}} + 0.15 \cdot S_{\text{rtt}}),\ 0,\ 100\Big)$$
+
+各子项归一化（均截断至 `[0, 1]`）：
+- $S_{\text{loss}} = \min(1,\ \text{Loss} / 0.15)$（15% 丢包即打满）
+- $S_{\text{ttfb}} = \min\Big(1,\ \max(0,\ \frac{\text{TTFB} - 1.5 \cdot \text{RTT}_{\text{base}}}{1500\text{ms}})\Big)$（首包相对基线多拖 1.5s 打满）
+- $S_{\text{jitter}} = \min(1,\ \text{Jitter} / 150\text{ms})$
+- $S_{\text{rtt}} = \min\Big(1,\ \max(0,\ \frac{\text{RTT}_{\text{med}} - \text{RTT}_{\text{base}}}{\max(200\text{ms},\ 1.5 \cdot \text{RTT}_{\text{base}})})\Big)$
+- **硬覆盖**：触发「黑洞判定」（连续 3 次超时）时，强制 `DI = 100`。
+
+#### 4. 状态机与干预动作（带滞回与冷却，防震荡）
+
+4 个状态：`HEALTHY` → `DEGRADING` → `CONGESTED` → `DEAD`
+
+| 状态 | 进入条件 | 退出/恢复条件 | 干预动作 |
+| :--- | :--- | :--- | :--- |
+| **HEALTHY** | `DI < 30` | — | 正常使用有界 mux（`slot-a`），记录基线；仅执行**预防性温和轮换**（单槽位连续运行满 45~60 分钟且处于低负载窗口时，平滑切到 `slot-b` 避开长连接限速）。 |
+| **DEGRADING**（前置止抖） | `30 ≤ DI < 60` 持续 2 个周期（≥10s） | `DI < 20` 持续 3 个周期 | 1. 缩短探测周期至 3s；<br>2. 触发**连接轮换**：`selector` 切至备用有界 mux 槽位（`slot-a ↔ slot-b`），老连接自然排空（不强杀），新流走新 TCP 隧道甩开单流限速与轻微 HoL。 |
+| **CONGESTED**（强干预/解 HoL） | `60 ≤ DI < 90` 持续 2 个周期，或轮换后 15s 内 DI 未降 ≥15 | `DI < 35` 持续 6 个周期（≥30s） | 1. **降级去复用**：切至 `slot-nomux`（关闭 mux，解除 TCP 套 TCP 队头阻塞）；<br>2. 清理已卡死/超时长连接（通过 Clash API 仅关闭持续无吞吐的僵死连接，尽量不误杀活跃流）。 |
+| **DEAD**（快速判死） | `DI ≥ 90` 或连续 3 次探测超时（≤9s 判死） | 备用槽位探测连续 2 次成功 | 1. 立即 `DELETE /connections` 清理当前槽位所有半死假活连接（打破客户端傻等超时）；<br>2. 强制切换至健康探测通过的槽位（`slot-b` 或 `slot-nomux`）；<br>3. 若所有槽位均失败，进入指数退避探测（3s→6s→12s），记录断流事件，绝不盲目高频重启 sing-box。 |
+
+**防震荡护栏（MVP 必带）**：
+- **冷却时间（Cooldown）**：每次非 `DEAD` 切换后至少锁定 **30s** 才允许下次切换；
+- **熔断上限**：10 分钟内切换超过 6 次，锁定至 `slot-nomux` 保底 10 分钟并告警，防止网络彻底烂掉时疯狂抖动。
+
+---
+
+### 二、可复现弱网实测方法
+
+原则：**不靠玄学体感，用可控弱网注入 + 固定脚本跑出对照组 vs 实验组数据**。
+
+#### 1. 弱网故障注入环境（在自有 VPS 入口网卡或测试中转机用 Linux `tc` + `iptables`）
+准备 4 个标准故障剧本（封装成 `scripts/netem-fault.sh {clean|peak|hol|blackhole|reset}`）：
+1. **基线（Clean）**：无注入，测对照组基准。
+2. **晚高峰限速+抖动+丢包（Peak）**：
+   - `tc qdisc add dev eth0 root handle 1: tbf rate 10mbit burst 32kbit latency 400ms`
+   - `tc qdisc add dev eth0 parent 1:1 handle 10: netem delay 80ms 40ms distribution normal loss 5% 25%`（带 25% 突发相关性，模拟真实晚高峰成串丢包）。
+3. **长连接越用越卡 / HoL 模拟（Long-conn / HoL）**：
+   - 先正常跑 2 分钟，再针对**已建立超过 60s 的长连接端口/流**叠加 `tbf` 限速到 1Mbps + 8% 丢包（模拟运营商/中转对长连接 QoS 降级），新端口保持正常——专门验证**连接轮换**与**去 mux 降级**效果。
+4. **半死假活 / 黑洞（Blackhole）**：
+   - 在传输中途用 `iptables -I INPUT -p tcp --dport <slot-a-port> -j DROP`（注意用 `DROP` 不是 `REJECT`，模拟无 RST 的静默丢包黑洞），持续 60s。
+
+#### 2. 自动化压测与采集（`scripts/bench-anti-degrade.sh`）
+通过本地代理同时跑两类流量，持续 5 分钟/场景：
+- **背景吞吐流**：持续下载/拉流（模拟看视频/大文件），每 1s 记录瞬时速率。
+- **前景并发短流**：每 2s 并发发起 5 个小请求（模拟网页/API/AI 对话首包），记录每个请求的 **TTFB**、**是否成功**、**断流恢复耗时（从故障注入到首个 200 响应的秒数）**。
+
+#### 3. 对照设计
+- **对照组 A**：原版 sing-box（SS2022 + 默认静态 h2mux，无抗劣化引擎）
+- **对照组 B**：原版 sing-box（SS2022 无 mux，无抗劣化引擎）
+- **实验组 C**：风驰 v4（SS2022 + 有界 mux + `fengchi-guard` 抗劣化引擎）
+
+每次跑完自动输出 Markdown 对比表（中位 TTFB、P95 TTFB、请求成功率、黑洞恢复耗时、长连接吞吐衰减率）。
+
+---
+
+### 三、README 首屏中英记忆点文案
+
+定位策略：**第一眼记住「抗劣化引擎」这个单点杀器，第二眼看到背后完整的「SS2022 + mux + 内核调优 + 中转落体」全覆盖底座**。
+
+#### 中文版首屏
+> **风驰（FengChi）—— 内置抗劣化引擎的 sing-box 代理加速套件**
+>
+> **白天谁都快，晚高峰不卡才算数。**
+> 专治中转隧道「晚高峰越用越卡、TCP 套 TCP 队头阻塞、半死假活、无故断流」。
+>
+> - **核心杀器 · 抗劣化引擎**：实时采集 RTT / 抖动 / 丢包 / 新流首包，计算劣化指数，自动执行**前置止抖、有界连接轮换、拥塞去复用降级、9 秒内快速判死恢复**。
+> - **全覆盖底座 · 开箱即用**：基于 `sing-box` 深度整合 SS2022、有界 h2mux/smux、BBR/内核参数调优与「机场中转 → 自有 VPS」一站式部署运维。
+
+#### 英文版首屏
+> **FengChi — sing-box Proxy Acceleration Suite with an Anti-Degradation Engine**
+>
+> **Any tunnel is fast at noon. Staying fast through peak-hour congestion is what counts.**
+> Built to eliminate long-connection decay, TCP-over-TCP head-of-line blocking, silent blackholes, and mid-stream stalls on relay-to-VPS tunnels.
+>
+> - **Signature Engine · Anti-Degradation**: Continuously scores tunnel health from RTT, jitter, loss, and fresh-stream TTFB—automatically triggering **proactive jitter damping, bounded mux rotation, congestion fallback, and <9s blackhole recovery**.
+> - **Full-Stack Foundation**: One-stop `sing-box` deployment combining SS2022, bounded h2mux/smux, Linux kernel/BBR tuning, and relay-to-VPS orchestration.
+
+---
+
+### 四、v4 第一步验收标准（全部需留证，不达标不进下一阶段）
+
+1. **引擎功能验收（日志 + 状态机轨迹）**
+   - `fengchi-guard` 能稳定采集 4 项信号（RTT/Jitter/Loss/TTFB）并每秒/每周期输出结构化日志（含 `DI` 值、当前状态、当前槽位、触发原因）。
+   - 正常链路持续运行 30 分钟：无误触发切换（除预期的温和轮换外），CPU 占用 < 2%，内存 < 30MB。
+2. **弱网实测验收（可复现对比报告）**
+   - **黑洞场景（Blackhole）**：对照组 A 恢复耗时通常 > 30s~60s（等 TCP 超时）；实验组 C **≤ 12s 内完成判死、清僵死连接并切槽恢复**，且提供 `netem-fault.sh` + 压测日志原文。
+   - **长连接劣化/HoL 场景**：实验组 C 的 **P95 TTFB 较对照组 A 下降 ≥ 35%**，吞吐衰减显著收敛。
+   - **晚高峰抖动丢包场景（Peak）**：实验组 C 连续 5 分钟请求成功率 **≥ 98%**（或显著高于对照组 A），且 **10 分钟内切换次数 ≤ 6 次**（验证防震荡冷却与熔断生效）。
+3. **无侵入与回滚验收**
+   - 关闭 `fengchi-guard` 服务后，sing-box 本身保持正常转发不中断；一键回退到静态配置可在 10 秒内完成，验证通过并记录命令输出。
+4. **文档与版本纪律**
+   - 实测方法、脚本、对照组原始数据表提交至仓库（分支/开发态，**不急发 v4 tag**），README 首屏文案仅在拿到真实对比数据后再同步挂上实测数字，不写空口号。
+
+---
+
+如果这个第一步设计方向没问题，下一步就可以按「1. 写 `fengchi-guard` 最小原型 + 双槽位 sing-box 模板 → 2. 写 `tc netem` 弱网压测脚本跑对照组/实验组数据 → 3. 依据实测调参收敛」的顺序落地。需要我现在细化 `fengchi-guard` 的配置 schema / 状态机伪代码，还是先确认这套方案？

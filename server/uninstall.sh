@@ -38,7 +38,7 @@ rm -f /etc/systemd/system/windrush.service /etc/systemd/system/windrush-probe.se
 rm -f /etc/systemd/system/latency-accel.service /etc/systemd/system/latency-accel-probe.service
 rm -f "$HOME/.config/systemd/user/windrush.service" "$HOME/.config/systemd/user/windrush-probe.service"
 rm -f /etc/init.d/windrush /etc/init.d/windrush-probe
-rm -f /usr/local/bin/windrush "$HOME/.local/bin/windrush"
+rm -f /usr/local/bin/windrush /usr/local/bin/soliton "$HOME/.local/bin/windrush" "$HOME/.local/bin/soliton"
 # v2.0: remove hy2 port-hop REDIRECT rules if they were applied
 if [ "$(id -u)" = "0" ] && [ -f "$CONF_DIR/hy2-port-hop.sh" ]; then
   bash "$CONF_DIR/hy2-port-hop.sh" rollback || true
