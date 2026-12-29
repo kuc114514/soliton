@@ -3,6 +3,20 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.6.3 — Laminar 鼠象分层（晚高峰实测纠偏）
+
+面向通用用户：默认 safe 纯 SS 防负优化，象流直通不劫持；`LAMINAR_MODE="laminar3"` 仅精确交互白名单（github.com/api.github.com/news.ycombinator.com/stackoverflow.com）经「⚡ 鼠流实验」开关组（默认跟随主组零撕裂）走 4 槽预热池；`QUIC_MODE="reject-media"` 可选治链式 UDP 黑洞。三处模板（FlClash/Clash Verge/gen_clients）同步，服务端补 udp_fragment。
+
+晚高峰同出口实测（Mbps，单设备抽样）：宽槽位克隆 140、单池复用候选 170、兜底 210–370、safe 230、laminar3 280，视频不卡。宽槽位克隆废弃，证据优先。
+
+### 候选迭代记录
+- 候选3（未发布）：Chen 实测候选2 打开 YouTube 卡飞。Neon 发掘根因链——测速纯 TCP 与 YouTube QUIC/UDP443+数十路子域是两条路径，9080 SS2022 UDP 经链式前置从未验过（udp_fragment 未开/MTU/机场 UDP）；laminar2 硬编码 googlevideo 劫持致出口撕裂为真 bug。候选3 默认 safe 兜底护航、QUIC 精准开关、laminar3 反向鼠象（白名单入池）、dns 悬空分组修复、幂等清理；服务端模板补 udp_fragment + prefer_ipv4（未部署）。mock 26/26、矩阵 211/211，待手机复测。
+- Laminar不放弃改机制：单池4槽170 vs 兜底210（81%）证伪relay下h2mux；默认safe纯SS防负优化，laminar2鼠象分层实验（小流预热池/大流直通），待手机复测未发布。 — Laminar 保守纠偏（候选，未发布，等晚高峰手机复测）
+
+- 手机晚高峰实测证伪 18 槽经中转前置：加速 140 Mbps vs 同出口兜底 370 Mbps（白天 500）。本地直连 A/B 未覆盖中转嵌套拥塞，证据优先，18 宽槽位默认废弃。
+- 保守默认：`SOLITON_LAMINAR = false`，无克隆单池 `max-connections: 4 / min-streams: 1`；`true` 仅 lite 对照 3 克隆 × `max-connections: 2`（共 6 槽），relay 慎用、开启前晚高峰实测对比兜底。Mihomo YAML 默认无克隆单池 4 槽，sing-box 客户端 `max_connections: 4`。
+- 未发布新版；晚高峰手机中位吞吐 ≥ 兜底 90% 且体感不劣才考虑 v3.6.3。
+
 ## v3.6.2 — Soliton Laminar（孤波层流）配置层落地 + v3.6.0 客户端纠偏
 
 向后兼容 v3.6.1，服务端端口/密码/协议零变更；全覆盖底座与 v3.6.0 服务端内核治本项（`tcp_retries2=6`、`initcwnd 16`、4MB 缓冲、砍保温组）全部保留。
