@@ -84,7 +84,7 @@ EOF
     ;;
   restart) "$0" stop; sleep 1; "$0" start ;;
   status)
-    if [ -f "$CONF/windrush.pid" ] && kill -0 "$(cat "$CONF/windrush.pid")" 2>/dev/null; then echo running; else echo stopped; fi
+    if [ -f "$CONF/windrush.pid" ] && kill -0 "$(cat "$CONF/windrush.pid")" 2>/dev/null; then echo running; else echo stopped; exit 1; fi
     ;;
   *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
 esac
@@ -110,6 +110,7 @@ wr_install_services() {
         systemctl restart windrush-probe
       fi
       systemctl is-active windrush
+      if [ "$probe_port" != 0 ]; then systemctl is-active windrush-probe; fi
       ;;
     systemd-user)
       mkdir -p "$HOME/.config/systemd/user"
@@ -120,21 +121,27 @@ wr_install_services() {
       systemctl --user restart windrush
       [ -f "$tmp/windrush-probe.service" ] && systemctl --user restart windrush-probe
       systemctl --user is-active windrush
+      if [ "$probe_port" != 0 ]; then systemctl --user is-active windrush-probe; fi
       ;;
     openrc)
       install -m 755 "$tmp/windrush.openrc" /etc/init.d/windrush
       [ -f "$tmp/windrush-probe.openrc" ] && install -m 755 "$tmp/windrush-probe.openrc" /etc/init.d/windrush-probe
       rc-update add windrush default >/dev/null 2>&1 || true
       rc-service windrush restart
+      rc-service windrush status
       if [ -f "$tmp/windrush-probe.openrc" ]; then
         rc-update add windrush-probe default >/dev/null 2>&1 || true
         rc-service windrush-probe restart
+        rc-service windrush-probe status
       fi
       ;;
     ctl)
       install -m 755 "$tmp/windrush-ctl.sh" "$WR_CONF_DIR/windrush-ctl.sh"
       "$WR_CONF_DIR/windrush-ctl.sh" restart
+      # Give a child that fails during startup time to exit before committing.
+      sleep 1
       "$WR_CONF_DIR/windrush-ctl.sh" status
+      if [ "$probe_port" != 0 ]; then kill -0 "$(cat "$WR_CONF_DIR/probe.pid")"; fi
       ;;
   esac
   rm -rf "$tmp"

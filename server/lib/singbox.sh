@@ -21,7 +21,7 @@
 #   HY2_UP_MBPS/HY2_DOWN_MBPS brutal bandwidth from the CLIENT's perspective
 #   (server inbound swaps them); HY2_PORT_HOP=START-END (client ports range +
 #   hy2-port-hop.sh REDIRECT script written next to the config, apply/rollback);
-#   SRS_ROUTING=on|off (default off), CLIENT_MUX=on|off (default on) recorded
+#   SRS_ROUTING=on|off (default off), CLIENT_MUX=auto|on|off (default auto) recorded
 #   in nodes.json for gen_clients.py / windrush share.
 
 wr_build_singbox() {
@@ -48,7 +48,7 @@ probe_path = os.environ.get("PROBE_PATH", "/generate_204")
 udp = os.environ.get("NO_UDP", "0") != "1"
 version = os.environ.get("VERSION", "dev")
 strategy = os.environ.get("OUTBOUND_STRATEGY", "urltest") or "urltest"
-remote_mux = (os.environ.get("REMOTE_MUX", "on") or "on") != "off"
+remote_mux = (os.environ.get("REMOTE_MUX", "off") or "off").strip().lower() == "on"
 urltest_url = os.environ.get("URLTEST_URL", "") or "http://www.gstatic.com/generate_204"
 keep_local = os.environ.get("KEEP_LOCAL_DIRECT", "0") == "1"
 dry_run = os.environ.get("DRY_RUN", "0") == "1"
@@ -109,9 +109,9 @@ if hy2_port_hop:
 srs_routing = (os.environ.get("SRS_ROUTING", "off") or "off").strip().lower()
 if srs_routing not in ("on", "off"):
     fail("bad --srs-routing: on|off")
-client_mux = (os.environ.get("CLIENT_MUX", "on") or "on").strip().lower()
-if client_mux not in ("on", "off"):
-    fail("bad --client-mux: on|off")
+client_mux = (os.environ.get("CLIENT_MUX", "auto") or "auto").strip().lower()
+if client_mux not in ("auto", "on", "off"):
+    fail("bad --client-mux: auto|on|off")
 tls_cert = os.environ.get("TLS_CERT", "")
 tls_key = os.environ.get("TLS_KEY", "")
 if bool(tls_cert) != bool(tls_key):
@@ -292,6 +292,8 @@ for i in range(count if "ss2022" in protocols else 0):
         "type": "shadowsocks", "tag": f"windrush-{port}", "listen": "::",
         "listen_port": port, "method": "2022-blake3-aes-128-gcm",
         "password": pw, "multiplex": {"enabled": True, "padding": False},
+        # QUIC大包经双重封装超MTU: 不开udp_fragment会EMSGSIZE静默丢包(YouTube卡飞根因链, 2026-12-29)
+        "udp_fragment": True,
     })
     pub = int(public_port) + i if public_port else port
     name = "⚡ 风驰落地" if i == 0 else f"⚡ 风驰出口{i + 1}"
@@ -531,7 +533,15 @@ if "hy2" in protocols:
     print(f"[hy2] udp/{hy2_port} sni={hy2_sni} cert_sha256_pin={pin}"
           + (" (self-signed: clients must skip verify / pin this hash)" if self_signed else ""))
 
-outbounds = [{"type": "direct", "tag": "direct", "connect_timeout": "5s"}]
+# P0 defense-in-depth at the generator choke point (install also validates):
+if mode == "egress" and not remotes:
+    fail("--mode egress requires a remote target (--remote-targets-file); refusing silent direct via VPS IP")
+if (mode == "relay" and count > 1 and target_proto == "ss" and not remotes
+        and target_password in ("", "CHANGE_ME_TARGET_PASSWORD")):
+    fail("relay count>1 loopback ss exits need target password (WINDRUSH_TARGET_PASSWORD); refusing placeholder-password exits")
+
+outbounds = [{"type": "direct", "tag": "direct", "connect_timeout": "5s",
+              "domain_strategy": "prefer_ipv4"}]  # 防劣质IPv6解析拖慢YouTube子域冷开
 rules = []
 
 if not remotes:
@@ -568,7 +578,8 @@ else:
                   "server_port": r["port"], "method": r["method"], "password": r["password"]}
             if remote_mux:
                 ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_streams": 4, "padding": False}
+                                   "max_connections": 4, "min_streams": 1,
+                                   "padding": False}  # never max_streams (peak-negative)
         else:
             ob = {"type": "socks", "tag": r["tag"], "server": r["host"],
                   "server_port": r["port"], "version": "5", "connect_timeout": "5s"}
@@ -669,7 +680,7 @@ if "reality" in protocols:
 meta = {"schema_version": "2.0", "version": version, "mode": mode, "host": public_host,
         "probe_port": probe_port, "probe_path": probe_path, "udp": udp, "nodes": nodes,
         "protocols": protocols_meta, "chain": chain, "endpoints": endpoints,
-        "client_mux": client_mux == "on", "srs_routing": srs_routing == "on"}
+        "client_mux": client_mux, "srs_routing": srs_routing == "on"}
 
 for path, content in [
     (os.environ["WR_OUT_CFG"], json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"),

@@ -28,7 +28,7 @@ OUT_DIR="${WINDRUSH_OUT_DIR:-out}"
 REMOTE_TARGETS="${WINDRUSH_REMOTE_TARGETS:-}"
 REMOTE_TARGETS_FILE="${WINDRUSH_REMOTE_TARGETS_FILE:-}"
 OUTBOUND_STRATEGY="${WINDRUSH_OUTBOUND_STRATEGY:-urltest}"
-REMOTE_MUX="${WINDRUSH_REMOTE_MUX:-on}"
+REMOTE_MUX="${WINDRUSH_REMOTE_MUX:-off}"
 URLTEST_URL="${WINDRUSH_URLTEST_URL:-http://www.gstatic.com/generate_204}"
 KEEP_LOCAL_DIRECT="${WINDRUSH_KEEP_LOCAL_DIRECT:-0}"
 PROTOCOLS="${WINDRUSH_PROTOCOLS:-ss2022}"
@@ -41,7 +41,7 @@ HY2_UP_MBPS="${WINDRUSH_HY2_UP_MBPS:-}"
 HY2_DOWN_MBPS="${WINDRUSH_HY2_DOWN_MBPS:-}"
 HY2_PORT_HOP="${WINDRUSH_HY2_PORT_HOP:-}"
 SRS_ROUTING="${WINDRUSH_SRS_ROUTING:-off}"
-CLIENT_MUX="${WINDRUSH_CLIENT_MUX:-on}"
+CLIENT_MUX="${WINDRUSH_CLIENT_MUX:-auto}"
 EGRESS_MODE="${WINDRUSH_EGRESS_MODE:-split}"
 NO_TOUCH_EXISTING=1
 EXPERIMENTAL_V2_EGRESS="${WINDRUSH_EXPERIMENTAL_V2_EGRESS:-0}"
@@ -81,7 +81,7 @@ Usage: bash server/install.sh [--mode auto|direct|relay|egress|router|kernel-onl
   --remote-targets-file F  one remote URI per line (# comments); preferred: keeps
                          passwords out of the process list (ps aux)
   --outbound-strategy S  urltest (auto fastest+failover, default) | selector (fixed first)
-  --remote-mux on|off    h2mux to ss2022 remotes (default on; socks5 ignores)
+  --remote-mux on|off    h2mux to ss2022 remotes (default off; socks5 ignores)
   --urltest-url URL      urltest probe URL (default gstatic generate_204)
   --keep-local-direct    first entry stays local-direct; rest chain to remotes
   --protocols LIST       ss2022,reality,hy2 any combo (default ss2022, v1.2-compatible)
@@ -102,9 +102,9 @@ Usage: bash server/install.sh [--mode auto|direct|relay|egress|router|kernel-onl
   --srs-routing on|off   client CN-direct routing (default off): sing-box client
                          gets geosite-cn/geoip-cn SRS rule-sets + fakeip/DoH dns,
                          mihomo gets a GEOSITE/GEOIP snippet to merge
-  --client-mux on|off    client-side smux/h2mux (default on). High packet loss:
-                         off avoids one lost packet stalling every multiplexed
-                         stream (head-of-line blocking); pair with --remote-mux off
+  --client-mux auto|on|off client-side smux/h2mux (default auto: direct on,
+                         relay off — relay mux measured negative at peak).
+                         on forces mux both modes; off disables (high loss)
   --interactive          wizard (environment summary + 2-3 questions)
   --yes, -y              non-interactive: planner recommendation + safe defaults
                          (no mode given = auto direct-first; never prompts)
@@ -223,7 +223,7 @@ case "$TARGET_PROTO" in ss|socks|http) ;; *) echo "bad target-proto: $TARGET_PRO
 case "$OUTBOUND_STRATEGY" in urltest|selector) ;; *) echo "bad outbound-strategy: $OUTBOUND_STRATEGY (urltest|selector)"; exit 1;; esac
 case "$REMOTE_MUX" in on|off) ;; *) echo "bad remote-mux: $REMOTE_MUX (on|off)"; exit 1;; esac
 case "$SRS_ROUTING" in on|off) ;; *) echo "bad srs-routing: $SRS_ROUTING (on|off)"; exit 1;; esac
-case "$CLIENT_MUX" in on|off) ;; *) echo "bad client-mux: $CLIENT_MUX (on|off)"; exit 1;; esac
+CLIENT_MUX="$(printf %s "$CLIENT_MUX" | tr A-Z a-z)"; case "$CLIENT_MUX" in auto|on|off) ;; *) echo "bad client-mux: $CLIENT_MUX (auto|on|off)"; exit 1;; esac
 for _v in "$HY2_UP_MBPS" "$HY2_DOWN_MBPS"; do
   case "$_v" in ''|*[!0-9]*) [ -z "$_v" ] || { echo "bad hy2 mbps: $_v (positive integer Mbps; fill 80-90% of real bandwidth)"; exit 1; };; esac
 done
@@ -351,11 +351,81 @@ if [ "$INTERACTIVE" = "1" ]; then
   fi
 fi
 
+# P0 fail-closed entry validation (outside review): never silently generate
+# broken loopback exits or a fake residential egress that actually goes direct.
+if [ "$MODE" = "egress" ] && [ -z "$REMOTE_TARGETS" ] && [ -z "$REMOTE_TARGETS_FILE" ]; then
+  echo "[ERR] --mode egress requires a residential remote target; without it traffic would silently go direct via this VPS IP." >&2
+  echo "      Provide --remote-targets-file <file> (preferred) or --remote-target <uri>, or use --mode direct." >&2
+  exit 1
+fi
+# Newline in a password/username cannot round-trip through secret/config
+# files without silent mangling: reject explicitly instead of corrupting auth.
+case "$TARGET_PASSWORD" in
+  *$'\n'*|*$'\r'*)
+    echo "[ERR] target password contains a newline; refusing (newline passwords cannot be stored losslessly). Use a password without newline." >&2
+    exit 1 ;;
+esac
+case "$TARGET_USER" in
+  *$'\n'*|*$'\r'*)
+    echo "[ERR] target user contains a newline; refusing." >&2
+    exit 1 ;;
+esac
+# Config transaction (R8 rebase): lock the config directory and recover any
+# interrupted publication BEFORE reading prior settings (relay secret,
+# probe_path, old credentials), so reads never see a half-published tree.
+# Directory flock survives the short-lived Python helper because fd 9 belongs
+# to this shell's open file description. dry-run touches nothing and
+# kernel-only never reads the config directory: neither takes the lock.
+wr_tx() { python3 "$SCRIPT_DIR/lib/config_tx.py" "$1" "$WR_CONF_DIR"; }
+if [ "$DRY_RUN" = 1 ] && [ -e "$WR_CONF_DIR/.soliton-config-tx" ]; then
+  echo "[WARN] interrupted config transaction present in $WR_CONF_DIR; dry-run reads may reflect a half-published tree. Run a real install/upgrade to recover first." >&2
+fi
+if [ "$DRY_RUN" != 1 ]; then
+  wr_ensure_deps
+  if [ "$MODE" != kernel-only ]; then
+    mkdir -p "$WR_CONF_DIR"
+    if [ "${WR_INHERIT_INSTALL_LOCK:-0}" != 1 ]; then exec 9<"$WR_CONF_DIR"; fi
+    wr_tx lock
+    wr_tx recover
+  fi
+fi
+
+# upgrade recovery: relay target password lives in a 0600 secret file (never config.env/profile)
+if [ -z "$TARGET_PASSWORD" ] && [ "$KEEP" = "1" ] && [ -s "$WR_CONF_DIR/relay-target.secret" ]; then
+  TARGET_PASSWORD="$(cat "$WR_CONF_DIR/relay-target.secret")"
+fi
+case "$TARGET_PASSWORD" in
+  *$'\n'*|*$'\r'*)
+    echo "[ERR] recovered target password contains a newline; refusing rather than silently mangling it." >&2
+    exit 1 ;;
+esac
+if [ "$MODE" = "relay" ] && [ "$COUNT" -gt 1 ] && [ "$TARGET_PROTO" = "ss" ] \
+   && [ -z "$REMOTE_TARGETS" ] && [ -z "$REMOTE_TARGETS_FILE" ] \
+   && { [ -z "$TARGET_PASSWORD" ] || [ "$TARGET_PASSWORD" = "CHANGE_ME_TARGET_PASSWORD" ]; }; then
+  echo "[ERR] relay count>1 loopback ss exits need the original exit password; refusing to write placeholder-password exits that silently fail." >&2
+  echo "      Provide WINDRUSH_TARGET_PASSWORD env (preferred) or --target-password, or --count 1, or a --remote-targets-file chain." >&2
+  exit 1
+fi
+
 # probe path: keep old on upgrade (v1 clients); fresh install fixed /generate_204
 # (v2.0.1: random path removed - it added an unverified variable to transit selection)
 OLD_CONFIG="$WR_CONF_DIR/config.env"
 if [ -z "$PROBE_PATH" ] && [ -f "$OLD_CONFIG" ]; then
-  PROBE_PATH="$(sed -n 's/^probe_path=//p' "$OLD_CONFIG" | head -n1)"
+  # config.env values are %q-quoted; decode without sourcing the file.
+  PROBE_PATH="$(python3 - "$OLD_CONFIG" <<'PY'
+import re, sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    if line.startswith("probe_path="):
+        raw = line[len("probe_path="):].rstrip("\n")
+        if raw == "''":
+            print("")
+        elif len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+            print(raw[1:-1].replace("'\\''", "'"))
+        else:
+            print(re.sub(r"\\(.)", r"\1", raw))
+        break
+PY
+)"
 fi
 if [ -z "$PROBE_PATH" ]; then
   if [ "$KEEP" = "1" ]; then PROBE_PATH="/generate_204"
@@ -384,39 +454,45 @@ OLD_CREDS_FILE=""
 export OLD_CREDS_FILE
 
 write_config_env() {
-  cat > "$1" <<EOF
-mode=$MODE
-base_port=$BASE_PORT
-count=$COUNT
-target_base=$TARGET_BASE
-target_proto=$TARGET_PROTO
-probe_port=$PROBE_PORT
-probe_path=$PROBE_PATH
-public_host=$PUBLIC_HOST
-public_port=$PUBLIC_PORT
-no_udp=$NO_UDP
-outbound_strategy=$OUTBOUND_STRATEGY
-remote_mux=$REMOTE_MUX
-urltest_url=$URLTEST_URL
-keep_local_direct=$KEEP_LOCAL_DIRECT
-protocols=$PROTOCOLS
-reality_port=$REALITY_PORT
-reality_sni=$REALITY_SNI
-hy2_port=$HY2_PORT
-tls_cert=$TLS_CERT
-tls_key=$TLS_KEY
-hy2_up_mbps=$HY2_UP_MBPS
-hy2_down_mbps=$HY2_DOWN_MBPS
-hy2_port_hop=$HY2_PORT_HOP
-srs_routing=$SRS_ROUTING
-client_mux=$CLIENT_MUX
-egress_mode=$EGRESS_MODE
-no_touch_existing=$NO_TOUCH_EXISTING
-experimental_v2_egress=$EXPERIMENTAL_V2_EGRESS
-detected_scenario=$PLAN_SCENARIO
-remote_enabled=$([ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ] && echo 1 || echo 0)
-version=$VERSION
-EOF
+  # config.env is sourced by upgrade.sh: quote every value with %q so a
+  # user-controlled field (target_user, paths, URLs) can never inject shell.
+  local remote_enabled=0
+  { [ -n "$REMOTE_TARGETS" ] || [ -n "$REMOTE_TARGETS_FILE" ]; } && remote_enabled=1
+  {
+    printf 'mode=%q\n' "$MODE"
+    printf 'base_port=%q\n' "$BASE_PORT"
+    printf 'count=%q\n' "$COUNT"
+    printf 'target_base=%q\n' "$TARGET_BASE"
+    printf 'target_proto=%q\n' "$TARGET_PROTO"
+    printf 'target_method=%q\n' "$TARGET_METHOD"
+    printf 'target_user=%q\n' "$TARGET_USER"
+    printf 'probe_port=%q\n' "$PROBE_PORT"
+    printf 'probe_path=%q\n' "$PROBE_PATH"
+    printf 'public_host=%q\n' "$PUBLIC_HOST"
+    printf 'public_port=%q\n' "$PUBLIC_PORT"
+    printf 'no_udp=%q\n' "$NO_UDP"
+    printf 'outbound_strategy=%q\n' "$OUTBOUND_STRATEGY"
+    printf 'remote_mux=%q\n' "$REMOTE_MUX"
+    printf 'urltest_url=%q\n' "$URLTEST_URL"
+    printf 'keep_local_direct=%q\n' "$KEEP_LOCAL_DIRECT"
+    printf 'protocols=%q\n' "$PROTOCOLS"
+    printf 'reality_port=%q\n' "$REALITY_PORT"
+    printf 'reality_sni=%q\n' "$REALITY_SNI"
+    printf 'hy2_port=%q\n' "$HY2_PORT"
+    printf 'tls_cert=%q\n' "$TLS_CERT"
+    printf 'tls_key=%q\n' "$TLS_KEY"
+    printf 'hy2_up_mbps=%q\n' "$HY2_UP_MBPS"
+    printf 'hy2_down_mbps=%q\n' "$HY2_DOWN_MBPS"
+    printf 'hy2_port_hop=%q\n' "$HY2_PORT_HOP"
+    printf 'srs_routing=%q\n' "$SRS_ROUTING"
+    printf 'client_mux=%q\n' "$CLIENT_MUX"
+    printf 'egress_mode=%q\n' "$EGRESS_MODE"
+    printf 'no_touch_existing=%q\n' "$NO_TOUCH_EXISTING"
+    printf 'experimental_v2_egress=%q\n' "$EXPERIMENTAL_V2_EGRESS"
+    printf 'detected_scenario=%q\n' "$PLAN_SCENARIO"
+    printf 'remote_enabled=%q\n' "$remote_enabled"
+    printf 'version=%q\n' "$VERSION"
+  } > "$1"
   chmod 600 "$1"
 }
 
@@ -457,6 +533,23 @@ wr_apply_port_hop() {
   fi
 }
 
+write_relay_secret() {
+  # $1 = conf/out dir. 0600 atomic write; password never goes to config.env/profile/logs.
+  [ "$MODE" = "relay" ] && [ "$COUNT" -gt 1 ] && [ -n "$TARGET_PASSWORD" ] || return 0
+  mkdir -p "$1"
+  ( umask 077; printf %s "$TARGET_PASSWORD" > "$1/.relay-target.secret.tmp" )
+  chmod 600 "$1/.relay-target.secret.tmp"
+  mv "$1/.relay-target.secret.tmp" "$1/relay-target.secret"
+  chmod 600 "$1/relay-target.secret"
+}
+
+deploy_gen_clients() {
+  # $1 = conf/out dir. windrush share delegates to this single renderer.
+  mkdir -p "$1/lib"
+  install -m 644 "$SCRIPT_DIR/lib/gen_clients.py" "$1/lib/gen_clients.py" 2>/dev/null \
+    || cp "$SCRIPT_DIR/lib/gen_clients.py" "$1/lib/gen_clients.py"
+}
+
 gen_all_clients() {
   # $1 = nodes.json, $2 = client out dir
   python3 "$SCRIPT_DIR/lib/gen_clients.py" "$1" "$2" "--clients=$CLIENTS"
@@ -475,30 +568,31 @@ if [ "$DRY_RUN" = "1" ]; then
     wr_write_service_files "$OUT_DIR/service" "${WR_BIN_DIR}/sing-box" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
   fi
   write_config_env "$OUT_DIR/config.env"
+  write_relay_secret "$OUT_DIR"
+  deploy_gen_clients "$OUT_DIR"
   install -m 755 "$SCRIPT_DIR/windrush" "$OUT_DIR/windrush" 2>/dev/null || cp "$SCRIPT_DIR/windrush" "$OUT_DIR/windrush"
   echo "dry-run done (mode=$MODE init=$WR_INIT): $OUT_DIR/"
   exit 0
 fi
 
 wr_print_env_summary
-wr_ensure_deps
 
 BACKUP_BASE="/root"; [ "$WR_IS_ROOT" = "1" ] || BACKUP_BASE="$HOME/.windrush-backups"
-BACKUP="$BACKUP_BASE/backup-windrush-$(date +%Y%m%d%H%M%S)"
-mkdir -p "$BACKUP"
+BACKUP="$BACKUP_BASE/backup-windrush-$(date +%Y%m%d%H%M%S)-$$"
+mkdir -p -m 700 "$BACKUP"
 sysctl -a > "$BACKUP/sysctl-before.txt" 2>/dev/null || true
 cp /etc/sysctl.d/99-windrush.conf "$BACKUP/" 2>/dev/null || true
-cp -r "$WR_CONF_DIR" "$BACKUP/windrush-etc" 2>/dev/null || true
+if [ -d "$WR_CONF_DIR" ]; then cp -a "$WR_CONF_DIR" "$BACKUP/windrush-etc"; fi
 echo "backup: $BACKUP"
 
-wr_apply_sysctl
-
 if [ "$MODE" = "kernel-only" ]; then
+  wr_apply_sysctl
   echo "done (kernel-only). rollback: bash server/uninstall.sh"
   exit 0
 fi
 
 if [ "$MODE" = "router" ]; then
+  wr_apply_sysctl
   mkdir -p "$WR_CONF_DIR"
   write_router_guide "$WR_CONF_DIR/router-guide.txt"
   write_config_env "$WR_CONF_DIR/config.env"
@@ -508,18 +602,38 @@ fi
 
 wr_ensure_singbox
 export WR_SINGBOX_BIN
-mkdir -p "$WR_CONF_DIR/client"
-wr_build_singbox "$WR_CONF_DIR/sing-box.json" "$WR_CONF_DIR/credentials.txt" "$WR_CONF_DIR/nodes.json"
-wr_apply_port_hop "$WR_CONF_DIR"
+wr_tx begin
+wr_abort_install() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  wr_tx recover || { echo 'Configuration recovery incomplete; preserve transaction directory.' >&2; exit 1; }
+  exit "$rc"
+}
+trap wr_abort_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+stage="$WR_CONF_DIR/.soliton-config-tx/new"
+wr_build_singbox "$stage/sing-box.json" "$stage/credentials.txt" "$stage/nodes.json"
+"$WR_SINGBOX_BIN" check -c "$stage/sing-box.json"
+gen_all_clients "$stage/nodes.json" "$stage/client"
+cp "$SCRIPT_DIR/probe204.py" "$stage/probe204.py"
+echo "$VERSION" > "$stage/VERSION"
+write_config_env "$stage/config.env"
+write_relay_secret "$stage"
+deploy_gen_clients "$stage"
+wr_tx publish
+# Re-check with final TLS paths before any service restart or system tuning.
 "$WR_SINGBOX_BIN" check -c "$WR_CONF_DIR/sing-box.json"
-gen_all_clients "$WR_CONF_DIR/nodes.json" "$WR_CONF_DIR/client"
-cp "$SCRIPT_DIR/probe204.py" "$WR_CONF_DIR/probe204.py"
-echo "$VERSION" > "$WR_CONF_DIR/VERSION"
-write_config_env "$WR_CONF_DIR/config.env"
+wr_apply_sysctl
 mkdir -p "$WR_BIN_DIR"
 install -m 755 "$SCRIPT_DIR/windrush" "$WR_BIN_DIR/windrush"
 ln -sf windrush "$WR_BIN_DIR/soliton" 2>/dev/null || cp "$SCRIPT_DIR/windrush" "$WR_BIN_DIR/soliton"
-wr_install_services "$WR_SINGBOX_BIN" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH"
+# Do not pass the install lock to long-lived ctl children.
+wr_install_services "$WR_SINGBOX_BIN" "$WR_CONF_DIR/sing-box.json" "$PROBE_PORT" "$PROBE_PATH" 9<&-
+wr_tx commit
+trap - EXIT INT TERM HUP
+wr_apply_port_hop "$WR_CONF_DIR"
 
 echo
 echo "== Soliton 孤波 v$VERSION 安装完成 (mode=$MODE init=$WR_INIT) =="

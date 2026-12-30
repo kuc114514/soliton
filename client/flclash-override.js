@@ -2,8 +2,8 @@
 var MODE = "relay"; // "relay"=经前置中转 | "direct"=直连VPS
 var VPS = "__VPS_IP__";
 var PROBE_PORT = 18080;
-var CLIENT_MUX = "auto"; // auto: relay默认关smux(实测170vs210负优化) direct单池4槽; true/false强制
-var LAMINAR_MODE = "safe"; // Soliton Laminar 孤波层流 v3.6.3: safe=默认纯SS防负优化; laminar3=鼠象分层实验(鼠流白名单走预热池,象流直通不劫持)
+var CLIENT_MUX = "auto"; // auto: relay默认关smux(实测170vs210负优化) direct单池4槽; "on"强制开/"off"关
+var LAMINAR_MODE = "safe"; // Soliton Laminar 孤波层流 v3.6.4: safe=默认纯SS防负优化; laminar3=鼠象分层实验(鼠流白名单走预热池,象流直通不劫持)
 var QUIC_MODE = "allow"; // allow=不屏蔽QUIC; reject-media=仅拒流媒体域UDP443回退TCP(链式UDP黑洞时用)
 var NODES = [
   { name: "⚡ Soliton 落地", port: 9080, password: "__PASSWORD_9080__" },
@@ -19,7 +19,7 @@ const main = (config) => {
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : !!CLIENT_MUX;
+  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : (CLIENT_MUX === "on" || CLIENT_MUX === true);
   var laminar3 = LAMINAR_MODE === "laminar3";
   var generatedNames = {};
   NODES.forEach(function (n) {
@@ -28,7 +28,7 @@ const main = (config) => {
     generatedNames[n.name + " ·鼠流池"] = 1;
   });
   var original = config.proxies.filter(function (p) { return !generatedNames[p.name]; });
-  // Soliton Laminar v3.6.3 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通不劫持;
+  // Soliton Laminar v3.6.4 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通不劫持;
   // laminar3 时首节点派生鼠流预热池(4槽h2mux,only-tcp),仅精确交互白名单经开关组入池。
   // 宽槽位克隆经中转晚高峰实测负优化已废弃,严禁 max-streams。
   var nodes = [], mousePoolName = null;

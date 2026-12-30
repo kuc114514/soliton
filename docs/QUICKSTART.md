@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于 Soliton 孤波 v3.6.3（Soliton Laminar 鼠象分层，默认 safe 防负优化）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
+> 适用于 Soliton 孤波 v3.6.4（诚实与安全收口：fq 真下发、配置事务、mux 默认 auto/off、egress fail-closed；Soliton Laminar 鼠象分层默认 safe 防负优化）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 
@@ -43,7 +43,7 @@ cat /etc/windrush/client/sub-base64.txt             # 通用订阅导入
 
 整段复制下来。⚠️ 脚本里含节点密码，不要发给别人、不要提交到仓库。
 
-> Soliton Laminar v3.6.3 鼠象分层：默认 `LAMINAR_MODE="safe"` 纯 SS，选节点方式不变；改 `"laminar3"` 后仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组，手动切鼠流池才实验）走预热池，视频/下载/测速直通不劫持。链式 UDP 黑洞时 `QUIC_MODE="reject-media"`。
+> Soliton Laminar v3.6.4 鼠象分层（自 v3.6.3）：默认 `LAMINAR_MODE="safe"` 纯 SS、鼠流池默认关且不生成（实测关掉就好），选节点方式不变；显式改 `"laminar3"` 后仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组，手动切鼠流池才实验）走预热池，视频/下载/测速直通不劫持。链式 UDP 黑洞时 `QUIC_MODE="reject-media"`。
 
 ## 第三步：导入客户端
 
@@ -99,7 +99,7 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 - `--hy2-up-mbps/--hy2-down-mbps`：Hy2 brutal 带宽，填**你客户端**真实上/下行的 **80–90%**（如宽带上行 100M 填 80）。**填虚高反降速**，拿不准就不填。
 - `--hy2-port-hop 20000-30000`：UDP 端口跳跃抗 QoS。安全组放行整个 UDP 段；服务端 root 时自动加 REDIRECT（回滚 `sudo bash /etc/windrush/hy2-port-hop.sh rollback`），重启后需重跑 `apply`。
 - `--srs-routing on`：sing-box 客户端国内直连分流 + fakeip DNS（DoH 占位可改）；mihomo 文件内有 GEOSITE/GEOIP 片段待合并。
-- 高丢包线路加 `--client-mux off --remote-mux off` 关复用防队头阻塞；正常线路保持默认开。
+- v3.6.4 起 mux 默认收口：`--client-mux auto`（relay 关、direct 开）+ `--remote-mux off`；高丢包线路再加 `--client-mux off` 全关防队头阻塞，低丢包直连可 `--client-mux on` 强制开。
 
 ## 常见问题
 
@@ -122,7 +122,10 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 | Hy2 连不上 | 查安全组 443/udp 是否放行；运营商封 UDP 时改 `--hy2-port` 或只用 Reality |
 | Hy2 开了 brutal 反而变慢 | 带宽填虚高了：改填真实带宽 80–90%，或去掉 `--hy2-*-mbps` 走 BBR 自动 |
 | 端口跳跃不生效 | 查安全组是否放行整个 UDP 段；无 root 安装时手动 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；重启后需重跑 apply |
-| 高丢包时网页卡死 | 重装加 `--client-mux off --remote-mux off`，或切 Hy2 节点 |
+| 高丢包时网页卡死 | 重装加 `--client-mux off`（链式默认已关），或切 Hy2 节点 |
+| egress 模式报错无 remote | v3.6.4 起 fail-closed：补 `--remote-targets-file`，不再静默直连 VPS IP |
+| 装完想核 fq 是否真生效 | `bash scripts/doctor.sh` 只读实况体检（`--json` 机器可读） |
+| 晚高峰量化对比 | `bash scripts/peakbench.sh`（样本不足不报 p99、小波动判 INCONCLUSIVE）；改动有没有用用 `--proxy A --proxy-b B` 配对 ABBA，见 `docs/peakbench-paired.md` |
 
 
 ## v3.1 自测与非交互
@@ -134,3 +137,14 @@ bash server/install.sh --yes           # 非交互：planner 推荐 + 安全默�
 bash server/install.sh --yes --save-config profile.json   # 保存脱敏配置
 bash server/install.sh --config profile.json --yes        # 迁移复用
 ```
+
+## v3.6.4 升级与回滚速记
+
+```bash
+sudo bash server/upgrade.sh     # 保留配置/密码升级；relay 密码迁入 relay-target.secret(0600)
+bash scripts/doctor.sh          # 只读核对 fq/内核实况与配置漂移
+bash scripts/peakbench.sh --proxy socks5h://127.0.0.1:18080 --proxy-b socks5h://127.0.0.1:18081 --save night1.json  # 配对 ABBA 裁决单变量改动（未做手机3晚实测）
+sudo bash server/uninstall.sh   # 卸载并还原原 qdisc/sysctl（--restore <备份> 回滚）
+```
+
+客户端回滚最快：切回原节点或移除覆写脚本，原订阅全程未动。配置事务只回滚受管配置文件，不回滚二进制/服务单元/内核参数/已运行进程，失败后先看 doctor/status 再决定恢复（边界见 `docs/r4.md`）。

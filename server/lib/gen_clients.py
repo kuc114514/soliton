@@ -12,6 +12,7 @@ Surge/Loon/QX fragments do not export Reality/Hysteria2 (noted in-file).
 Usage: gen_clients.py <nodes.json> <out_dir> [--clients all|flclash,verge,mihomo,singbox,surge,shadowrocket,loon,qx,uris,sub]
 """
 import base64
+import copy
 import json
 import os
 import sys
@@ -34,7 +35,17 @@ def normalize(meta):
     meta.setdefault("chain", {"enabled": False, "remotes": []})
     meta.setdefault("endpoints", [])
     meta.setdefault("protocols", {})
-    meta.setdefault("client_mux", "auto")  # auto: relay关smux direct开
+    cm = meta.get("client_mux", "auto")
+    if isinstance(cm, bool):  # legacy boolean: true was old installer default -> auto (relay off, stop-loss)
+        import sys as _s; print("WARN legacy boolean client_mux mapped to auto/off; set string 'on' to force mux on relay", file=_s.stderr)
+        cm = "auto" if cm else "off"
+    elif cm is None:
+        cm = "auto"
+    elif isinstance(cm, str) and cm.strip().lower() in ("auto", "on", "off", "true", "false"):
+        cm = {"true": "auto", "false": "off"}.get(cm.strip().lower(), cm.strip().lower())
+    else:
+        raise SystemExit(f"bad client_mux: {cm!r} (auto|on|off)")
+    meta["client_mux"] = cm
     meta.setdefault("srs_routing", False)
     for n in meta.get("nodes", []):
         n.setdefault("method", "2022-blake3-aes-128-gcm")
@@ -45,7 +56,7 @@ def effective_mux(meta):
     cm = meta.get("client_mux", "auto")
     if cm == "auto":
         return meta.get("mode") != "relay"
-    return bool(cm)
+    return cm == "on"
 
 def probe_url(meta):
     if meta.get("probe_port"):
@@ -178,7 +189,7 @@ var VPS = {json.dumps(meta['host'])};
 var PROBE_URL = {json.dumps(probe_url)};
 var UDP = {udp_js};
 var CLIENT_MUX = {json.dumps(meta["client_mux"])}; // auto: relay关smux direct开
-var LAMINAR_MODE = "safe"; // Soliton Laminar v3.6.3: safe=默认纯SS防负优化; laminar3=鼠象分层实验
+var LAMINAR_MODE = "safe"; // Soliton Laminar v3.6.4: safe=默认纯SS防负优化; laminar3=鼠象分层实验
 var QUIC_MODE = "allow"; // allow / reject-media(流媒体UDP443回退TCP)
 var NODES = [
 {nodes_js}
@@ -194,7 +205,7 @@ var EXTRA = {extra_js};
   config["keep-alive-idle"] = 15;
   config.proxies = config.proxies || [];
   config["proxy-groups"] = config["proxy-groups"] || [];
-  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : !!CLIENT_MUX;
+  var effectiveMux = CLIENT_MUX === "auto" ? MODE !== "relay" : CLIENT_MUX === "on";
   var laminar3 = LAMINAR_MODE === "laminar3";
   var generatedNames = {{}};
   NODES.forEach(function (n) {{
@@ -202,7 +213,7 @@ var EXTRA = {extra_js};
     for (var k = 1; k <= 3; k++) generatedNames[n.name + " ·" + k] = 1;
   }});
   var original = config.proxies.filter(function (p) {{ return !generatedNames[p.name]; }});
-  // Soliton Laminar v3.6.3 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通;
+  // Soliton Laminar v3.6.4 鼠象分层: 主节点默认纯SS(relay)/单池4槽(direct),象流直通;
   // laminar3 首节点派生鼠流预热池,仅精确交互白名单经开关组入池。宽槽位克隆已废弃。
   var nodes = [], mousePoolName = null;
   NODES.forEach(function (n) {{
@@ -378,7 +389,7 @@ var EXTRA = {extra_js};
 
 def render_mihomo_yaml(meta):
     lines = [f"# Soliton v{meta['version']} Mihomo/ClashMeta/Stash/OpenClash proxies",
-             "# Soliton Laminar v3.6.3 鼠象分层：默认safe纯SS/单池4槽；--laminar on 生成鼠流预热池+⚡鼠流实验开关组(默认跟随主组)",
+             "# Soliton Laminar v3.6.4 鼠象分层：默认safe纯SS、鼠流池默认关且不生成（实测关掉就好）；--laminar on 才生成鼠流预热池+⚡鼠流实验开关组(默认跟随主组)",
              "proxies:"]
     udp_s = "true" if meta["udp"] else "false"
     laminar = bool(meta.get("laminar", False))  # laminar3 鼠流池实验,默认关
@@ -616,6 +627,11 @@ def render_surge(meta):
         "[Proxy]",
     ]
     for n in meta["nodes"]:
+        # Surge fields are comma-separated with no documented escaping:
+        # a comma/newline password would inject fields. Skip + say so.
+        if any(c in n["password"] for c in (",", "\n", "\r")) or n["password"] != n["password"].strip():
+            lines.append(f"# [跳过] {n['name']}: 密码含逗号/换行/首尾空格，Surge 片段无法安全表达，请改用其他客户端或换密码")
+            continue
         extra = ", underlying-proxy=🔗 前置中转" if meta["mode"] == "relay" else ""
         lines.append(
             f"{n['name']} = ss, {meta['host']}, {n['port']}, encrypt-method={n['method']}, "
@@ -646,12 +662,19 @@ def render_loon(meta):
     if extra_note(meta):
         lines.append(extra_note(meta).rstrip("\n"))
     lines.append("[Proxy]")
+    kept = []
     for n in meta["nodes"]:
+        # Loon password is a quoted field; quote/backslash/newline would
+        # break out of it. Skip + say so instead of emitting a broken line.
+        if any(c in n["password"] for c in ('"', "\\", "\n", "\r")):
+            lines.append(f"# [跳过] {n['name']}: 密码含引号/反斜杠/换行，Loon 片段无法安全表达，请改用其他客户端或换密码")
+            continue
+        kept.append(n)
         lines.append(
             f"{n['name']} = Shadowsocks, {meta['host']}, {n['port']}, {n['method']}, "
             f"\"{n['password']}\", udp={udp_s}, fast-open=true"
         )
-    names = ", ".join(n["name"] for n in meta["nodes"])
+    names = ", ".join(n["name"] for n in kept)
     if names:
         lines += ["", "[Proxy Group]", f"⚡ Soliton = select, {names}"]
     return "\n".join(lines) + "\n"
@@ -664,6 +687,21 @@ def render_qx(meta):
         "# Trojan 兼容入口已明确不做（协议层近天花板，理由见 README 路线图）；iOS 上请改用 Shadowrocket / Surge / Stash / Sing-box。\n"
         + extra_note(meta)
     )
+
+
+def render_share(nodes, fmt):
+    """One-time share rendering: single source of truth (windrush share delegates here).
+
+    fmt: clash|singbox|uri. Returns (body_bytes, content_type).
+    """
+    meta = normalize(copy.deepcopy(nodes))
+    if fmt == "uri":
+        return ("\n".join(all_uris(meta)) + "\n").encode(), "text/plain; charset=utf-8"
+    if fmt == "singbox":
+        return render_singbox_client(meta).encode(), "application/json"
+    if fmt == "clash":
+        return render_mihomo_yaml(meta).encode(), "text/yaml; charset=utf-8"
+    raise ValueError(f"bad share format: {fmt}")
 
 
 ALL = {

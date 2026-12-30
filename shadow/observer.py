@@ -29,7 +29,7 @@ def port_class(addr, proto):
         return "other"
     return f"443/{proto}" if port == 443 else "other"
 
-@dataclass
+@dataclass(slots=True)
 class Flow:
     fid: str
     proto: str = "tcp"
@@ -47,6 +47,8 @@ class Flow:
     prev_t: float = 0.0
     rx_rate: float = 0.0         # bytes/s, last interval
     tx_rate: float = 0.0
+
+    _generation: object = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def q_delay_ms(self):
@@ -69,34 +71,83 @@ class Flow:
             return "interactive"
         return "streaming"
 
+# Literal prefixes let the regex engine skip unrelated TCP_INFO fields.
+# Validate the old word boundary separately, including non-ASCII input.
+_RX = re.compile(r"bytes_received:(\d+)")
+_TX = re.compile(r"bytes_sent:(\d+)")
+_RTT = re.compile(r"rtt:([\d.]+)/")
+_MIN_RTT = re.compile(r"minrtt:([\d.]+)")
+
+
+def _match(pattern, line):
+    m = pattern.search(line)
+    while m and m.start():
+        c = line[m.start()-1]
+        if not (c == '_' or c.isalnum()):
+            break
+        m = pattern.search(line, m.end())
+    return m
+
+
 def parse_ss(text, now=None):
-    """Parse `ss -tinH` output into Flows. Pure function, unit-tested."""
-    now = time.time() if now is None else now
-    flows, cur = [], None
-    for line in text.splitlines():
-        if not line.startswith((" ", "\t")):
-            parts = line.split()
-            if len(parts) < 5 or parts[0] != "ESTAB":
-                cur = None
+    """List API retained for callers; sampling consumes one flow at a time."""
+    return list(iter_ss(text, time.time() if now is None else now))
+
+
+def _lines(text):
+    # Bounded batches retain the C splitlines fast path without a second
+    # full-size list of strings on large hosts. ss uses newline separators.
+    start = 0
+    while start < len(text):
+        end = text.find('\n', start + 32768)
+        if end < 0:
+            yield from text[start:].splitlines()
+            return
+        yield from text[start:end+1].splitlines()
+        start = end + 1
+
+
+def _records(text):
+    fid = None
+    for line in _lines(text):
+        if not line.startswith((' ', '\t')):
+            if fid is not None:
+                yield fid, remote, rx, tx, rtt, minimum
+            fid = None
+            parts = line.split(None, 5)
+            if len(parts) < 5 or parts[0] != 'ESTAB':
                 continue
-            local, remote = parts[3], parts[4]
-            cur = Flow(fid=flow_id(local, remote), remote_prefix=truncate_addr(remote),
-                       port_class=port_class(remote, "tcp"),
-                       first_seen=now, last_seen=now, prev_t=now)
-            flows.append(cur)
-        elif cur is not None:
-            for key, attr, cast in (("bytes_received:", "rx_bytes", int),
-                                    ("bytes_sent:", "tx_bytes", int)):
-                m = re.search(re.escape(key) + r"(\d+)", line)
-                if m:
-                    setattr(cur, attr, cast(m.group(1)))
-            m = re.search(r"\brtt:([\d.]+)/", line)
-            if m:
-                cur.rtt_ms = float(m.group(1))
-            m = re.search(r"\bminrtt:([\d.]+)", line)
-            if m:
-                cur.min_rtt_ms = float(m.group(1))
-    return flows
+            remote = parts[4]
+            fid = flow_id(parts[3], remote)
+            rx = tx = 0
+            rtt = minimum = None
+        elif fid is not None:
+            if m := _match(_RX, line):
+                rx = int(m[1])
+            if m := _match(_TX, line):
+                tx = int(m[1])
+            if m := _match(_RTT, line):
+                rtt = float(m[1])
+            if m := _match(_MIN_RTT, line):
+                minimum = float(m[1])
+    if fid is not None:
+        yield fid, remote, rx, tx, rtt, minimum
+
+
+def _new_flow(fid, remote, rx, tx, rtt, minimum, now):
+    f = Flow(fid)
+    f.remote_prefix = truncate_addr(remote)
+    f.port_class = port_class(remote, 'tcp')
+    f.first_seen = f.last_seen = f.prev_t = now
+    f.rx_bytes, f.tx_bytes = rx, tx
+    f.rtt_ms, f.min_rtt_ms = rtt, minimum
+    return f
+
+
+def iter_ss(text, now):
+    for record in _records(text):
+        yield _new_flow(*record, now)
+
 
 def read_nic_rx(path="/proc/net/dev", skip=("lo",)):
     total = 0
@@ -120,34 +171,53 @@ class ShadowObserver:
         now = time.time() if now is None else now
         if ss_text is None:
             ss_text = subprocess.run(["ss", "-tinH"], capture_output=True,
-                                     text=True, timeout=5).stdout
+                                     text=True, timeout=5, check=True).stdout
         if nic_rx is None:
             nic_rx = read_nic_rx()
         nic_rate = 0.0
         if self.nic_prev is not None and now > self.nic_prev_t:
             nic_rate = max(0, nic_rx - self.nic_prev) / (now - self.nic_prev_t)
-        seen = set()
-        for f in parse_ss(ss_text, now):
-            seen.add(f.fid)
-            old = self.flows.get(f.fid)
-            if old is None:
-                f.prev_rx, f.prev_tx, f.prev_t = f.rx_bytes, f.tx_bytes, now
-                self.flows[f.fid] = f
+        # Keep new IDs separate until the exact number of survivors is known.
+        current = self.flows
+        generation = object()
+        fresh = {}
+        kept = 0
+        for fid, remote, rx, tx, rtt, minimum in _records(ss_text):
+            old = current.get(fid)
+            if old is not None:
+                if old._generation is not generation:
+                    kept += 1
+                    old._generation = generation
             else:
-                dt = max(1e-9, now - old.prev_t)
-                old.rx_rate = max(0, f.rx_bytes - old.prev_rx) / dt
-                old.tx_rate = max(0, f.tx_bytes - old.prev_tx) / dt
-                old.prev_rx, old.prev_tx, old.prev_t = f.rx_bytes, f.tx_bytes, now
-                old.rx_bytes, old.tx_bytes = f.rx_bytes, f.tx_bytes
-                old.rtt_ms, old.min_rtt_ms, old.last_seen = f.rtt_ms, f.min_rtt_ms, now
-        for fid in [k for k in self.flows if k not in seen]:
-            del self.flows[fid]
+                old = fresh.get(fid)
+                if old is None:
+                    old = _new_flow(fid, remote, rx, tx, rtt, minimum, now)
+                    old.prev_rx, old.prev_tx = rx, tx
+                    fresh[fid] = old
+                    continue
+            dt = max(1e-9, now - old.prev_t)
+            old.rx_rate = max(0, rx - old.prev_rx) / dt
+            old.tx_rate = max(0, tx - old.prev_tx) / dt
+            old.rx_bytes, old.tx_bytes = rx, tx
+            old.rtt_ms, old.min_rtt_ms, old.last_seen = rtt, minimum, now
+            old.prev_rx, old.prev_tx, old.prev_t = rx, tx, now
+
+        if not kept:
+            current.clear()  # Empty snapshot or total churn: no per-key scan.
+        elif kept * 2 < len(current):
+            survivors = {k:f for k,f in current.items() if f._generation is generation}
+            current.clear()
+            current.update(survivors)
+        elif kept < len(current):
+            for k in [k for k,f in current.items() if f._generation is not generation]:
+                del current[k]
+        current.update(fresh)
         self.nic_prev, self.nic_prev_t = nic_rx, now
         return self.summarize(nic_rate, now)
 
     def summarize(self, nic_rx_rate, now):
         by_class = {}
-        qdelays, bulk_rx, owned_bulk_rx = [], 0.0, 0.0
+        peak, bulk_rx, owned_bulk_rx = None, 0.0, 0.0
         for f in self.flows.values():
             cls = f.classify(nic_rx_rate, now)
             by_class[cls] = by_class.get(cls, 0.0) + f.rx_rate
@@ -155,8 +225,9 @@ class ShadowObserver:
                 bulk_rx += f.rx_rate
                 if f.owned:
                     owned_bulk_rx += f.rx_rate
-            if f.q_delay_ms is not None:
-                qdelays.append(f.q_delay_ms)
+            q = f.q_delay_ms
+            if q is not None and (peak is None or q > peak):
+                peak = q
         denom = nic_rx_rate if nic_rx_rate > 0 else 0.0
         r_ctrl_tcp = bulk_rx / denom if denom else None
         r_ctrl_owned = owned_bulk_rx / denom if denom else None
@@ -164,7 +235,7 @@ class ShadowObserver:
             "ts": now, "mode": "shadow-observe-only",
             "flows": len(self.flows), "nic_rx_Bps": round(nic_rx_rate),
             "by_class_Bps": {k: round(v) for k, v in sorted(by_class.items())},
-            "q_delay_ms_max": round(max(qdelays), 1) if qdelays else None,
+            "q_delay_ms_max": round(peak, 1) if peak is not None else None,
             # R_ctrl only meaningful in queueing windows; caller gates q>15ms
             "R_ctrl_tcp": round(r_ctrl_tcp, 3) if r_ctrl_tcp is not None else None,
             "R_ctrl_owned": round(r_ctrl_owned, 3) if r_ctrl_owned is not None else None,

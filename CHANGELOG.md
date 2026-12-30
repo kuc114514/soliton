@@ -3,6 +3,31 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。
 主版本 = 不兼容变更，次版本 = 向后兼容新功能，修订号 = 向后兼容修复。
 
+## v3.6.4 — 诚实与安全收口（fq 真下发 + 配置事务 + P0 fail-closed）
+
+本版定位是正确性与诚实收口，不宣称新的晚高峰/公网提速：没有新的配对晚高峰 A/B 数据，鼠流池开池仍无可裁决收益（默认关），soak/shadow 数字为离线合成采样实验，probe204 限制模式回环实测更慢故默认关。向后兼容 v3.6.3 的端口/协议/密码；行为变更见下方「升级注意」。
+
+- R8 全量采纳 rebase（Minis GPT-6.3 Astra R8 全部 25 文件改动，基于 v3.6.3；不整包覆盖、逐批 rebase 保留全部 v3.6.4 P0）：① probe204 空闲轮询 0.5s→5s（连接就绪立即唤醒），`--bounded/--max-connections/--idle-timeout` 并发限额默认关、显式 opt-in，安装脚本不自动启用（回环实测限制模式更慢，不作公网结论，见 `docs/probe204.md`）；② soak/shadow 观测采样升级（单调时钟定点采样、流式汇总、timemirror/lens/repeat 离线分析、observer 按存活比例自适应回收），合成 5000 连接离线实验全量换新 P99 71.10→58.49ms，仅采样器实验、非公网加速；③ config_tx 配置事务深审合入（目录锁、stage 预生成+双校验、intent 落盘、逐文件原子发布、失败/SIGKILL 后恢复），受管集含 `relay-target.secret` 与且仅 `lib/gen_clients.py` 同发布同回滚，篡改 intent/符号链接/越界路径拒绝；边界不变：非全系统回滚，不回滚二进制/服务单元/内核参数/已运行进程（见 `docs/r4.md`）。
+- 鼠流池默认关强化（实测关掉就好）：三处模板默认 `LAMINAR_MODE="safe"` 时不生成鼠流池节点、「⚡ 鼠流实验」分组与白名单规则（矩阵断言锁定）；晚高峰抽样 safe 230 / laminar3 280 均在兜底 210–370 波动带内未测出差异，开池无可裁决收益，仅显式 `laminar3` + 手动切池才实验。
+
+- 补测三项隔离验收（`tests/test-isolated-v364.py` 74/74 + 矩阵 255/255）：真 upgrade 链路（旧产物→新 upgrade→真 install，fail-closed/幂等/多协议身份保留）、share 无源码树隔离（三格式字节一致、缺失硬失败、mux 矩阵）、特殊字符密码攻防（shell/引号/URI/YAML/前导横线/空格/Unicode 全链路精确往返，哨兵未触发）。补测查出并修三处真缺陷：`config.env` 全字段 `%q` 引用堵 upgrade `source` 注入（target_user 等用户字段）、含换行密码显式拒绝不静默篡改、Surge/Loon 无法安全表达的密码（逗号/引号/反斜杠/换行）跳过并明说不产出字段注入片段。
+
+- P0 新三项（未审领域跳出审查）：`windrush share` 删除第二套渲染器、委托 `gen_clients.render_share` 唯一真相源（安装部署到 conf/lib，找不到硬报错不 fallback），relay/auto 与 off 不再恒开 mux；relay 回环 target 密码落 `relay-target.secret`（0600 原子写，不进 config.env/profile），`target_method/target_user` 进 config.env，upgrade 缺密码/egress 无 remote 时 fail-closed 硬报错；`--mode egress` 无 remote 在 install 与生成器双层硬报错，拒绝静默直连 VPS IP；relay count>1 ss 无密码拒绝占位出口。
+
+- fq 真下发：`tc qdisc replace` 到默认路由网卡 + 实况校验（noqueue/mq 保守跳过不宣称），原 qdisc 记录供 uninstall 还原。此前只写 `default_qdisc`，已存在网卡不生效、体检误报。
+- `scripts/doctor.sh` 纯只读实况体检：配置 vs 网卡/内核实况、fq 漂移检测、AES/偷取/连接数，`--json`。
+- `scripts/peakbench.sh` 标准测量包（P0 统计诚实化）：n_ok<100 不报 p99（null）、失败样本计入 error_rate 与 penalized 分位、单轮小波动 verdict=INCONCLUSIVE 不伪门禁、硬 FAIL 仅 error_rate>2%/全失败、输出带 meta 元数据。
+- `scripts/peakbench.sh` 配对交替实测（Paired A/B，Astra 定案 + agy 复审修正）：`--proxy-b` 启用 ABBA 串行交替（默认 10 轮×每块 10 次、gap 2s、每臂预热 1 次，单臂默认不变），penalized 块 p50 配对差值 `(B-A)/A` 裁决，AB/BA 次序冲突与汇总 p95 尾部恶化一票否决，错误率硬 FAIL 按臂拆明（基准臂崩塌不归罪实验臂），凭据脱敏不进报告/报错，配对 JSON schema_version "2" 且单臂 `--baseline` 拒读。顺手修三处存量缺陷：curl 非零退出却已收到 2xx 时误判成功、参数缺值 `set -u` 崩溃改为 exit 64、重复 `retrans()` 死代码。工具零提速、不改任何默认机制；合成样本自动化验证，**未做真实手机 3 晚高峰配对实测**（协议见 `docs/peakbench-paired.md`，三晚全过才记候选收益）。
+- P0 对齐（跳出审查）：生成器 `CLIENT_MUX` 默认 `auto`（relay 关/direct 开，旧布尔 true 映射 auto 止损）、`REMOTE_MUX` 默认 off 且链式出站永不写 `max_streams`；README/PERFORMANCE 不可裁决数字诚实标注（140 低于兜底带、170/230/280 未测出差异），定位保持通用不收窄。
+- 窗口分档与 fq 强绑定但默认不搭车：`WR_WINDOW_TIER=1` 显式 opt-in 且 fq 实况确认才按内存抬 cap（≥2G 16MiB/≥8G 32MiB），否则锁 4MiB。晚高峰 A/B 数据扎实前不进默认。
+
+### 升级注意（行为变更）
+- `--client-mux` 默认 `on`→`auto`（relay 关、direct 开）、`--remote-mux` 默认 `on`→`off`：relay/链式场景吞吐与延迟形态会变，这是实测负优化后的收口；确需旧行为显式传 `--client-mux on --remote-mux on` 自行 A/B。
+- `--mode egress` 无 remote 从「静默直连 VPS IP」改为硬报错（install 与生成器双层）；relay count>1 且 ss 无回环密码拒绝占位出口。升级时若报此错，补 `--remote-targets-file` 或回环密码，不要绕过。
+- relay 回环密码迁移到 `relay-target.secret`（0600），不再进 `config.env`/profile；含换行密码显式拒绝。Surge/Loon 无法安全表达的密码跳过生成并明说，改用其他客户端或换密码。
+- fq 会真下发到默认路由网卡（noqueue/mq 保守跳过），原 qdisc 记录在案、uninstall 还原；配置事务只回滚受管配置文件，不回滚二进制/服务单元/内核参数/已运行进程（见 `docs/r4.md`）。
+- 验证：测试矩阵 255/255、隔离补测 74/74（upgrade/share/特殊字符密码）；未做：真实 systemd/OpenRC、整机掉电、v3.6.4 手机 3 晚高峰配对 A/B（配对工具仅合成样本验证）——不据此宣称提速。
+
 ## v3.6.3 — Laminar 鼠象分层（晚高峰实测纠偏）
 
 面向通用用户：默认 safe 纯 SS 防负优化，象流直通不劫持；`LAMINAR_MODE="laminar3"` 仅精确交互白名单（github.com/api.github.com/news.ycombinator.com/stackoverflow.com）经「⚡ 鼠流实验」开关组（默认跟随主组零撕裂）走 4 槽预热池；`QUIC_MODE="reject-media"` 可选治链式 UDP 黑洞。三处模板（FlClash/Clash Verge/gen_clients）同步，服务端补 udp_fragment。

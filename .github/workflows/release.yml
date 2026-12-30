@@ -18,6 +18,9 @@ jobs:
       - name: Syntax & dry-run checks
         run: |
           bash tests/test-matrix.sh
+          python3 tests/test-isolated-v364.py
+          python3 tests/test_config_tx.py
+          python3 tests/test_probe204.py
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2

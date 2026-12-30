@@ -12,9 +12,10 @@ python3 -m continuity.demo || FAIL=1
 if [ "${1:-}" = "--real-data" ] && [ -n "${2:-}" ]; then
   echo "-- Stage4 [REAL-DEVICE-SHADOW] manifest verify --"
   python3 - "$2" <<'PY' || FAIL=1
-import hashlib, json, os, sys
+import json, os, sys
+from soak.longtest import digest
 m = json.load(open(sys.argv[1])); d = os.path.dirname(sys.argv[1])
-sha = hashlib.sha256(open(os.path.join(d, m["samples_file"]), "rb").read()).hexdigest()
+sha = digest(os.path.join(d, m["samples_file"]))
 assert sha == m["sha256"], "SHA256 mismatch"
 print(json.dumps(m["summary"], indent=1)); print("manifest SHA256 OK")
 PY

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 PASS=0; FAIL=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+export WINDRUSH_TARGET_PASSWORD="test-target-pw"  # relay loopback fixture (P0: no placeholder exits)
 
 ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
@@ -164,7 +165,7 @@ cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 assert cfg["route"]["final"] == "direct"
 assert any(o["tag"].startswith("loop-") for o in cfg["outbounds"])
 assert nodes["schema_version"] == "2.0" and nodes["chain"]["enabled"] is False
-assert nodes["client_mux"] is True and nodes["srs_routing"] is False  # v2 defaults = v1.3 behavior
+assert nodes["client_mux"] == "auto" and nodes["srs_routing"] is False  # P0: default auto (relay off/direct on), string not bool
 assert nodes["protocols"] == {"ss2022": {"enabled": True, "count": 3}}  # default ss2022 only
 assert nodes["endpoints"] and nodes["endpoints"][0]["target"].startswith("http://")
 PY
@@ -172,11 +173,11 @@ PY
 O="$TMP/r1"
 run_case "r1 single ss2022 remote" "$O" "${MOCK_ENV[@]}" -- --mode relay --count 2 \
   --remote-target "ss2022://2022-blake3-aes-128-gcm:REMOTESECRET1@198.51.100.7:443#jp-1"
-pycheck "single ss2022 + h2mux + final" "$O/sing-box.json" "$O/nodes.json" <<'PY'
+pycheck "single ss2022 remote-mux default off + final" "$O/sing-box.json" "$O/nodes.json" <<'PY'
 import json, sys
 cfg, nodes = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 ob = [o for o in cfg["outbounds"] if o["tag"] == "jp-1"][0]
-assert ob["type"] == "shadowsocks" and ob["multiplex"]["protocol"] == "h2mux"
+assert ob["type"] == "shadowsocks" and "multiplex" not in ob  # P0 REMOTE_MUX default off
 assert cfg["route"]["final"] == "jp-1"
 assert nodes["chain"]["enabled"] and nodes["chain"]["strategy"] == "single"
 assert "password" not in json.dumps(nodes["chain"])
@@ -736,7 +737,7 @@ h = [i for i in cfg["inbounds"] if i["type"] == "hysteria2"][0]
 assert h["up_mbps"] == 180 and h["down_mbps"] == 80  # server up = client down
 hy = nodes["protocols"]["hysteria2"]
 assert hy["up_mbps"] == 80 and hy["down_mbps"] == 180 and hy["port_hop"] == "20000-30000"
-assert nodes["client_mux"] is False and nodes["srs_routing"] is True
+assert nodes["client_mux"] == "off" and nodes["srs_routing"] is True
 PYEOF
 check "hop script generated, syntax ok, has apply+rollback" bash -c \
   "bash -n '$O/hy2-port-hop.sh' && grep -q 'REDIRECT --to-ports' '$O/hy2-port-hop.sh' && \
@@ -771,8 +772,8 @@ check "mihomo brutal/ports + smux off + GEOSITE snippet" bash -c \
    grep -q 'GEOSITE,cn,DIRECT' '$O/client/mihomo-proxies.yaml' && \
    grep -q 'GEOIP,cn,DIRECT' '$O/client/mihomo-proxies.yaml'"
 check "URI carries port hop in authority" grep_q ":443,20000-30000/" "$O/client/uris.txt"
-check "flclash JS CLIENT_MUX=false + hy2 ports" bash -c \
-  "grep -q 'var CLIENT_MUX = false' '$O/client/flclash-override.js' && \
+check "flclash JS CLIENT_MUX=off + hy2 ports" bash -c \
+  "grep -q 'var CLIENT_MUX = \"off\"' '$O/client/flclash-override.js' && \
    grep -q '\"ports\": \"20000-30000\"' '$O/client/flclash-override.js'"
 if command -v node >/dev/null 2>&1; then
   check "flclash v2 node --check" node --check "$O/client/flclash-override.js"
@@ -856,7 +857,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "soliton --version is 3.6.3" bash -c "./server/windrush --version | grep -q '3.6.3'"
+check "soliton --version is 3.6.4" bash -c "./server/windrush --version | grep -q '3.6.4'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1196,7 +1197,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.6.3" bash -c "[ \"\$(cat VERSION)\" = 3.6.3 ]"
+check "VERSION is 3.6.4" bash -c "[ \"\$(cat VERSION)\" = 3.6.4 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1279,6 +1280,10 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
     "proxy-groups":[{name:"手动",type:"select",proxies:["香港 01"]}],rules:["MATCH,手动"]});
   let out=load(src)(base());
   assert.strictEqual(grp(out,"WindRush-KeepWarm"),undefined);
+  // default safe: mouse pool OFF and not generated (no node/group/rules)
+  assert.strictEqual(grp(out,"⚡ 鼠流实验"),undefined);
+  assert.ok(!out.proxies.some(p=>p.name.includes("鼠流池")));
+  assert.ok(!out.rules.some(r=>r.includes("鼠流")));
   const auto=grp(out,"⚡ 自动");
   assert.strictEqual(auto.tolerance,40); assert.strictEqual(auto.interval,180); assert.strictEqual(auto.lazy,false);
   // relay auto: smux off (170vs210 falsified), no clones
@@ -1304,6 +1309,218 @@ for(const f of ["client/flclash-override.js","client/clash-verge-override.js"]){
   assert.ok(direct.proxies.filter(p=>p.name.includes("鼠流池")).every(p=>!("dialer-proxy" in p)));
 }'
 fi
+
+echo "== v3.6.4 fq/doctor/peakbench =="
+check "doctor syntax" bash -n scripts/doctor.sh
+check "peakbench syntax" bash -n scripts/peakbench.sh
+check "doctor detects fq drift" bash -c "WR_MOCK_DEV=eth0 WR_MOCK_QDISC_CFG=fq WR_MOCK_QDISC_ACTUAL=pfifo_fast bash scripts/doctor.sh | grep -q drift-qdisc-not-applied"
+check "doctor json read-only" bash -c "WR_MOCK_DEV=eth0 WR_MOCK_QDISC_ACTUAL=fq bash scripts/doctor.sh --json | grep -q '\"read_only\": true'"
+check "window cap locked without fq" bash -c ". server/lib/kernel.sh; [ \"\$(WR_MOCK_DEV=eth0 WR_MOCK_QDISC_ACTUAL=pfifo_fast WR_MOCK_RAM_MB=8192 WR_WINDOW_TIER=1 wr_window_cap)\" = 4194304 ]"
+check "window cap tier with fq opt-in" bash -c ". server/lib/kernel.sh; [ \"\$(WR_MOCK_DEV=eth0 WR_MOCK_QDISC_ACTUAL=fq WR_MOCK_RAM_MB=8192 WR_WINDOW_TIER=1 wr_window_cap)\" = 33554432 ]"
+check "window cap default conservative" bash -c ". server/lib/kernel.sh; [ \"\$(WR_MOCK_DEV=eth0 WR_MOCK_QDISC_ACTUAL=fq WR_MOCK_RAM_MB=8192 wr_window_cap)\" = 4194304 ]"
+check "kernel tc qdisc replace present" grep_q "tc qdisc replace" server/lib/kernel.sh
+check "uninstall qdisc restore present" grep_q "qdisc-orig" server/uninstall.sh
+check "peakbench help" bash -c "bash scripts/peakbench.sh --help | grep -q peakbench"
+check "peakbench bad runs exit" bash -c "bash scripts/peakbench.sh --runs 0; [ \$? = 64 ]"
+
+check "peakbench gate exit3 negative" bash -c "printf '{\"throughput_mbps\":1000,\"ttfb_ms\":{\"p95\":0.01,\"p99\":0.01},\"fail_rate\":0,\"retrans_delta\":0}' > '$TMP/pb-fast.json'; python3 -m http.server 18197 --bind 127.0.0.1 >/dev/null 2>&1 & pid=\$!; sleep 1; bash scripts/peakbench.sh --url http://127.0.0.1:18197/ --runs 3 --baseline '$TMP/pb-fast.json' >/dev/null 2>&1; rc=\$?; kill \$pid 2>/dev/null; [ \$rc = 3 ]"
+check "doctor mq not drift" bash -c "WR_MOCK_DEV=eth0 WR_MOCK_QDISC_CFG=fq WR_MOCK_QDISC_ACTUAL=mq bash scripts/doctor.sh | grep -q warn-qdisc-uncontrollable"
+
+echo "== P0 align (outside review) =="
+check "install defaults auto/off" bash -c "grep -q 'WINDRUSH_CLIENT_MUX:-auto' server/install.sh && grep -q 'WINDRUSH_REMOTE_MUX:-off' server/install.sh"
+check "no max_streams in server gen" bash -c "! grep -rn '\"max_streams\": 4' server/ client/"
+check "gen legacy bool true relay mux off" bash -c "python3 - <<'PY'
+import sys; sys.path.insert(0,'server/lib')
+import importlib.util
+spec=importlib.util.spec_from_file_location('g','server/lib/gen_clients.py'); g=importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+for cm,mode,exp in [(True,'relay',False),(True,'direct',True),(False,'direct',False),('auto','relay',False),('auto','direct',True),('on','relay',True),('off','direct',False),(None,'relay',False)]:
+    m=g.normalize({'client_mux':cm,'mode':mode,'nodes':[]}); assert g.effective_mux(m)==exp,(cm,mode)
+try:
+    g.normalize({'client_mux':'yes','nodes':[]}); raise AssertionError('bad accepted')
+except SystemExit: pass
+print('ok')
+PY"
+check "peakbench p99 null n<100 + meta" bash -c "python3 -m http.server 18198 --bind 127.0.0.1 >/dev/null 2>&1 & pid=\$!; sleep 1; bash scripts/peakbench.sh --url http://127.0.0.1:18198/ --runs 3 --json > '$TMP/pb.json'; kill \$pid 2>/dev/null; python3 -c \"import json;d=json.load(open('$TMP/pb.json'));assert d['ttfb_ms']['p99'] is None and d['n_ok']==3 and d['meta']['schema_version']=='1' and 'latency_penalized_ms' in d\""
+check "peakbench noise inconclusive not fail" bash -c "python3 -m http.server 18199 --bind 127.0.0.1 >/dev/null 2>&1 & pid=\$!; sleep 1; bash scripts/peakbench.sh --url http://127.0.0.1:18199/ --runs 3 --save '$TMP/pb-base.json' >/dev/null; python3 -c \"import json;d=json.load(open('$TMP/pb-base.json'));d['ttfb_ms']['p95']=d['ttfb_ms']['p95']/1.12;json.dump(d,open('$TMP/pb-base2.json','w'))\"; out=\$(bash scripts/peakbench.sh --url http://127.0.0.1:18199/ --runs 3 --baseline '$TMP/pb-base2.json'); rc=\$?; kill \$pid 2>/dev/null; [ \$rc = 0 ]"
+check "README no cherry-pick claim" bash -c "! grep -q '140 vs 兜底 370' README.md && grep -q '未测出差异' README.md"
+
+
+echo "== P0 new: share reuse / upgrade secret / egress hard-fail =="
+check "share delegates gen_clients (no second renderer)" bash -c "grep -q '_load_gen_clients' server/windrush && ! grep -q 'client_mux = nodes.get' server/windrush && grep -q 'def render_share' server/lib/gen_clients.py"
+check "share mux matrix relay-auto/off no mux, direct-auto mux" bash -c "python3 - <<'PY'
+import importlib.util, json
+def load(name,path):
+    from importlib.machinery import SourceFileLoader
+    spec=importlib.util.spec_from_loader(name,SourceFileLoader(name,path)); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+w=load('w','server/windrush'); g=load('g','server/lib/gen_clients.py')
+base={'host':'203.0.113.10','probe_port':18080,'nodes':[{'name':'n1','port':9080,'password':'pw','method':'2022-blake3-aes-128-gcm'}],'protocols':{}}
+for mode,cm,exp in [('relay','auto',False),('relay','off',False),('direct','off',False),('direct','auto',True),('relay','on',True)]:
+    nodes=dict(base,mode=mode,client_mux=cm)
+    for fmt in ('clash','singbox','uri'):
+        body,ct=w.render_share(nodes,fmt,'.')
+        gbody,gct=g.render_share(nodes,fmt)
+        assert body==gbody and ct==gct,(mode,cm,fmt)
+    clash=w.render_share(nodes,'clash','.')[0].decode()
+    sb=json.loads(w.render_share(nodes,'singbox','.')[0])
+    assert ('smux: { enabled: true' in clash)==exp,(mode,cm,clash)
+    assert any('multiplex' in o for o in sb['outbounds'])==exp,(mode,cm,sb)
+print('ok')
+PY"
+check "relay secret 600 + target fields in config.env" bash -c "[ \$(stat -c %a '$TMP/c1/relay-target.secret') = 600 ] && grep -q '^target_method=aes-256-gcm$' '$TMP/c1/config.env' && grep -qF \"target_user=''\" '$TMP/c1/config.env' && ! grep -q 'test-target-pw' '$TMP/c1/config.env' && test -f '$TMP/c1/lib/gen_clients.py'"
+check "relay no password hard-fail" bash -c "WINDRUSH_TARGET_PASSWORD= DRY_RUN=1 WR_MOCK_IS_ROOT=1 WR_MOCK_INIT=systemd WR_MOCK_IPV4=203.0.113.10 bash server/install.sh --dry-run --out-dir '$TMP/p0-relay-nopw' --mode relay --count 2 >'$TMP/p0-relay-nopw.log' 2>&1; [ \$? -ne 0 ] && grep -q 'placeholder' '$TMP/p0-relay-nopw.log'"
+check "egress no remote hard-fail" bash -c "DRY_RUN=1 WR_MOCK_IS_ROOT=1 WR_MOCK_INIT=systemd WR_MOCK_IPV4=203.0.113.10 bash server/install.sh --dry-run --out-dir '$TMP/p0-egress' --mode egress >'$TMP/p0-egress.log' 2>&1; [ \$? -ne 0 ] && grep -q 'remote-targets-file' '$TMP/p0-egress.log'"
+check "upgrade fail-closed guards present" bash -c "grep -q 'relay-target.secret' server/upgrade.sh && grep -q 'target_method' server/upgrade.sh && grep -q 'mode.*egress' server/upgrade.sh"
+# keep-credentials recovery from secret file (upgrade path, no env password)
+mkdir -p "$TMP/p0conf/lib"; cp server/lib/gen_clients.py "$TMP/p0conf/lib/"
+printf 'mode=relay\nbase_port=9080\ncount=2\ntarget_base=8080\ntarget_proto=ss\ntarget_method=aes-256-gcm\nprobe_port=18080\n' > "$TMP/p0conf/config.env"
+printf 'port=9080 password=<redacted>\nport=9081 password=<redacted>\n' > "$TMP/p0conf/credentials.txt"
+printf %s 'recovered-target-pw' > "$TMP/p0conf/relay-target.secret"; chmod 600 "$TMP/p0conf/relay-target.secret"
+check "keep-credentials recovers target password from secret" bash -c "WINDRUSH_TARGET_PASSWORD= DRY_RUN=1 WR_MOCK_IS_ROOT=1 WR_MOCK_INIT=systemd WR_MOCK_IPV4=203.0.113.10 WINDRUSH_CONF_DIR='$TMP/p0conf' bash server/install.sh --dry-run --out-dir '$TMP/p0-keep' --mode relay --count 2 --keep-credentials >'$TMP/p0-keep.log' 2>&1 && grep -q 'recovered-target-pw' '$TMP/p0-keep/sing-box.json' && ! grep -q 'CHANGE_ME_TARGET_PASSWORD' '$TMP/p0-keep/sing-box.json'"
+
+echo "== v3.6.4 peakbench paired ABBA (fake curl, synthetic) =="
+# CURL_BIN fake curl: queue file gives exact <sec> <code> <rc> per call and
+# traces the -x proxy of every call, so ABBA order / never-direct / verdicts
+# are tested end to end through the bash loop, not just the python stats.
+cat > "$TMP/pbtest.py" <<'PYEOF'
+import json,os,subprocess,sys,tempfile
+PA,PB="socks5h://127.0.0.1:18080","socks5h://127.0.0.1:18081"
+FAKE='''#!/usr/bin/env bash
+proxy=DIRECT; prev=""
+for a in "$@"; do [ "$prev" = "-x" ] && proxy="$a"; prev="$a"; done
+echo "$proxy" >> "$PB_TRACE"
+n=$(cat "$PB_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$PB_COUNT"
+line=$(sed -n "${n}p" "$PB_QUEUE"); set -- $line
+printf '%s %s' "${1:-0}" "${2:-000}"; exit "${3:-0}"
+'''
+def entry(v):
+    if v is None: return "0.000000 000 28"
+    if isinstance(v,tuple): return f"{v[0]/1000:.6f} {v[1]} {v[2]}"
+    return f"{v/1000:.6f} 204 0"
+def run(queue,args):
+    d=tempfile.mkdtemp(dir=os.environ["PB_TMP"])
+    fake=os.path.join(d,"fakecurl"); open(fake,"w").write(FAKE); os.chmod(fake,0o755)
+    q=os.path.join(d,"queue"); open(q,"w").write("\n".join(entry(v) for v in queue)+"\n")
+    env=dict(os.environ,CURL_BIN=fake,PB_QUEUE=q,PB_TRACE=os.path.join(d,"trace"),
+             PB_COUNT=os.path.join(d,"count"))
+    p=subprocess.run(["bash","scripts/peakbench.sh"]+args,capture_output=True,text=True,env=env)
+    trace=open(env["PB_TRACE"]).read().splitlines() if os.path.exists(env["PB_TRACE"]) else []
+    js=None
+    try: js=json.loads(p.stdout)
+    except Exception: pass
+    return p.returncode,p.stdout,p.stderr,trace,js,d
+def block(spec,r,runs):
+    if callable(spec): return list(spec(r))
+    if isinstance(spec,list) and spec and isinstance(spec[0],list): return list(spec[r-1])
+    return [spec]*runs
+def paired(a,b,rounds=10,runs=10,warmup=1,extra=(),pa=PA,pb=PB,url=None,defaults=False):
+    queue=[100]*warmup+[100]*warmup
+    for r in range(1,rounds+1):
+        order="AB" if r%2==1 else "BA"
+        for arm in order: queue+=block(a if arm=="A" else b,r,runs)
+    args=["--proxy",pa,"--proxy-b",pb,"--gap","0","--json"]
+    if not defaults: args+=["--rounds",str(rounds),"--runs",str(runs),"--warmup",str(warmup)]
+    if url: args+=["--url",url]
+    return run(queue,args+list(extra))
+s=sys.argv[1]
+if s=="improved":
+    rc,out,err,trace,d,_=paired(100,80)
+    exp=[PA,PB]
+    for r in range(1,11):
+        for arm in ("AB" if r%2==1 else "BA"): exp+=[PA if arm=="A" else PB]*10
+    assert rc==0 and trace==exp,(rc,trace[:6])
+    assert d["paired"] is True and d["meta"]["schema_version"]=="2"
+    assert d["verdict"]=="CANDIDATE_IMPROVED" and d["summary"]["pairs_valid"]==10
+    assert d["summary"]["median_rel_change"]==-0.2 and d["summary"]["order"]=="ABBA"
+    assert d["arms"]["a"]["n_ok"]==100 and d["arms"]["b"]["n_ok"]==100
+elif s=="regressed":
+    rc,_,_,_,d,_=paired(100,120)
+    assert rc==0 and d["verdict"]=="CANDIDATE_REGRESSED" and d["summary"]["median_rel_change"]==0.2
+elif s=="noise":
+    rc,_,_,_,d,_=paired(100,95)
+    assert rc==0 and d["verdict"]=="INCONCLUSIVE" and "within_10pct_noise" in d["gate"]["inconclusive"]
+elif s=="order-conflict":
+    rc,_,_,_,d,_=paired(100,lambda r:[80]*10 if r%2==1 else [120]*10)
+    assert rc==0 and d["verdict"]=="INCONCLUSIVE" and d["summary"]["order_conflict"] is True
+    assert "order_bias_conflict" in d["gate"]["inconclusive"]
+elif s=="tail-veto":
+    rc,_,_,_,d,_=paired(100,lambda r:[85]*9+[200])
+    assert rc==0 and d["verdict"]=="INCONCLUSIVE"
+    assert "tail_p95_regressed>5%" in d["gate"]["inconclusive"],d["summary"]
+elif s=="err2-boundary":
+    rc,_,_,_,d,_=paired(100,lambda r:[None,None]+[80]*8 if r==1 else [80]*10)
+    assert rc==0 and d["arms"]["b"]["error_rate"]==0.02 and d["verdict"]=="CANDIDATE_IMPROVED"
+elif s=="errb3-fail":
+    rc,_,_,_,d,_=paired(100,lambda r:[None]*3+[80]*7 if r==1 else [80]*10)
+    assert rc==3 and d["verdict"]=="FAIL" and "arm_b_error_rate>2%" in d["gate"]["failures"]
+elif s=="erra3-fail":
+    rc,_,_,_,d,_=paired(lambda r:[None]*3+[100]*7 if r==1 else [100]*10,80)
+    assert rc==3 and d["verdict"]=="FAIL" and "arm_a_error_rate>2%" in d["gate"]["failures"]
+    assert "arm_b_error_rate>2%" not in d["gate"]["failures"]
+elif s=="missing-round":
+    rc,_,_,_,d,_=paired(100,lambda r:[None]*10 if r==1 else [80]*10)
+    assert rc==3 and d["summary"]["pairs_valid"]==9
+    r1=d["rounds_data"][0]
+    assert r1["valid"] is False and r1["delta_p50_ms"] is None and r1["rel_change_p50"] is None
+elif s=="survivor-penalized":
+    rc,_,_,_,d,_=paired(100,lambda r:[50]*4+[None]*6 if r==1 else [80]*10)
+    r1=d["rounds_data"][0]
+    assert r1["b"]["ok_p50"]==50 and r1["b"]["penalized_p50"]==10000 and r1["delta_p50_ms"]>0
+elif s=="low-rounds":
+    rc,_,_,_,d,_=paired(100,70,rounds=4)
+    assert rc==0 and d["verdict"]=="INCONCLUSIVE"
+    assert "insufficient_valid_pairs" in d["gate"]["inconclusive"]
+elif s=="invalid-args":
+    cases=[["--proxy-b",PB],["--proxy",PA,"--proxy-b","SOCKS5H://127.0.0.1:18080/"],
+     ["--proxy",PA,"--proxy-b",PB,"--rounds","3"],["--proxy",PA,"--proxy-b",PB,"--rounds","0"],
+     ["--proxy",PA,"--proxy-b",PB,"--gap","-1"],["--proxy",PA,"--proxy-b",PB,"--warmup","-1"],
+     ["--proxy",PA,"--proxy-b",PB,"--baseline","x.json"],
+     ["--proxy",PA,"--proxy-b",PB,"--download","https://example.com/f"],
+     ["--proxy",PA,"--proxy-b"],["--rounds","2"],["--runs","0"],["--bogus"]]
+    for args in cases:
+        rc,out,err,trace,_,_=run([],args)
+        assert rc==64 and trace==[],(args,rc,trace)
+elif s=="redact-save-baseline":
+    save=os.path.join(os.environ["PB_TMP"],"pb-paired-save.json")
+    rc,out,err,trace,d,_=paired(100,80,pa="socks5h://user:S3cr3tA@127.0.0.1:18080",
+        pb="socks5h://user:S3cr3tB@127.0.0.1:18081",
+        url="https://u:UrlSecret@example.com/generate_204",extra=["--save",save])
+    saved=open(save).read()
+    for secret in ("S3cr3tA","S3cr3tB","UrlSecret"):
+        assert secret not in out and secret not in err and secret not in saved
+    assert d["meta"]["params"]["proxy_a_redacted"]=="socks5h://127.0.0.1:18080"
+    assert d["meta"]["params"]["url"]=="https://example.com/generate_204"
+    rc,out,err,trace,_,_=run([100,100,100],["--runs","3","--baseline",save])
+    assert rc==64 and "S3cr3t" not in err
+elif s=="p99-threshold":
+    rc,_,_,_,d,_=paired(100,80)
+    assert d["arms"]["a"]["latency_ok_ms"]["p99"] is not None
+    assert d["arms"]["b"]["latency_ok_ms"]["p99"] is not None
+    rc,_,_,_,d,_=paired(100,lambda r:[None]+[80]*9 if r==1 else [80]*10)
+    assert d["arms"]["b"]["n_ok"]==99 and d["arms"]["b"]["latency_ok_ms"]["p99"] is None
+    assert d["arms"]["a"]["latency_ok_ms"]["p99"] is not None
+elif s=="rc-nonzero-200":
+    rc,out,err,trace,d,_=run([(100,200,28)]*3,["--runs","3","--json"])
+    assert rc==3 and d["n_ok"]==0 and d["verdict"]=="FAIL"
+elif s=="defaults":
+    rc,_,_,trace,d,_=paired(100,80,defaults=True)
+    p=d["meta"]["params"]
+    assert p["runs_per_block"]==10 and p["rounds"]==10 and p["warmup"]==1 and len(trace)==202
+    assert d["verdict"]=="CANDIDATE_IMPROVED"
+elif s=="single-warmup":
+    rc,_,_,trace,d,_=run([999,999,100,100,100],["--warmup","2","--runs","3","--json"])
+    assert rc==0 and d["n_ok"]==3 and d["ttfb_ms"]["p50"]==100 and len(trace)==5
+    assert d["meta"]["schema_version"]=="1"
+else: raise SystemExit("unknown scenario "+s)
+print("ok",s)
+PYEOF
+export PB_TMP="$TMP"
+for pb_case in improved regressed noise order-conflict tail-veto err2-boundary \
+    errb3-fail erra3-fail missing-round survivor-penalized low-rounds \
+    invalid-args redact-save-baseline p99-threshold rc-nonzero-200 defaults \
+    single-warmup; do
+  check "peakbench paired $pb_case" python3 "$TMP/pbtest.py" "$pb_case"
+done
+check "peakbench read-only no side effects" bash -c "! grep -Eq 'systemctl|sysctl|tc qdisc|/etc/' scripts/peakbench.sh"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

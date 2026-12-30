@@ -619,183 +619,40 @@ def cmd_check(args):
 # share
 # --------------------------------------------------------------------------
 
-def render_share(nodes, fmt):
-    """Render subscription content in memory from nodes.json (never to disk)."""
-    host = nodes.get("host") or "__VPS_IP__"
-    udp = nodes.get("udp", True)
-    entries = nodes.get("nodes") or []
-    proto = nodes.get("protocols") or {}
-    reality = proto.get("reality") if (proto.get("reality") or {}).get("enabled") else None
-    hy2 = proto.get("hysteria2") if (proto.get("hysteria2") or {}).get("enabled") else None
-    names = [n["name"] for n in entries] + [x["name"] for x in (reality, hy2) if x]
-    client_mux = nodes.get("client_mux", True)
-    srs_routing = nodes.get("srs_routing", False)
-    if fmt == "uri":
-        lines = []
-        for n in entries:
-            userinfo = base64.urlsafe_b64encode(
-                f"{n.get('method', '2022-blake3-aes-128-gcm')}:{n['password']}".encode()
-            ).decode().rstrip("=")
-            lines.append(f"ss://{userinfo}@{fmt_host(host)}:{n['port']}"
-                         f"#{urllib.parse.quote(n['name'], safe='')}")
-        if reality:
-            q = urllib.parse.urlencode({
-                "encryption": "none", "flow": reality.get("flow", "xtls-rprx-vision"),
-                "security": "reality", "sni": reality["server_name"],
-                "fp": reality.get("fingerprint", "chrome"),
-                "pbk": reality["public_key"], "sid": reality["short_id"], "type": "tcp"})
-            lines.append(f"vless://{reality['uuid']}@{fmt_host(host)}:{reality['port']}?{q}"
-                         f"#{urllib.parse.quote(reality['name'], safe='')}")
-        if hy2:
-            params = {"sni": hy2["server_name"]}
-            if hy2.get("insecure"):
-                params["insecure"] = "1"
-            if hy2.get("cert_sha256"):
-                params["pinSHA256"] = hy2["cert_sha256"]
-            ports = f"{hy2['port']},{hy2['port_hop']}" if hy2.get("port_hop") else str(hy2["port"])
-            lines.append(f"hysteria2://{urllib.parse.quote(hy2['password'], safe='')}"
-                         f"@{fmt_host(host)}:{ports}/?{urllib.parse.urlencode(params)}"
-                         f"#{urllib.parse.quote(hy2['name'], safe='')}")
-        return ("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8"
-    if fmt == "singbox":
-        outbounds = []
-        for n in entries:
-            ob = {"type": "shadowsocks", "tag": n["name"], "server": host,
-                  "server_port": n["port"],
-                  "method": n.get("method", "2022-blake3-aes-128-gcm"),
-                  "password": n["password"]}
-            if client_mux:
-                ob["multiplex"] = {"enabled": True, "protocol": "h2mux",
-                                   "max_connections": 4, "min_streams": 1, "padding": False}
-            if not udp:
-                ob["network"] = "tcp"
-            outbounds.append(ob)
-        if reality:
-            outbounds.append({
-                "type": "vless", "tag": reality["name"], "server": host,
-                "server_port": reality["port"], "uuid": reality["uuid"],
-                "flow": reality.get("flow", "xtls-rprx-vision"),
-                "tls": {"enabled": True, "server_name": reality["server_name"],
-                        "utls": {"enabled": True,
-                                 "fingerprint": reality.get("fingerprint", "chrome")},
-                        "reality": {"enabled": True,
-                                    "public_key": reality["public_key"],
-                                    "short_id": reality["short_id"]}}})
-        if hy2:
-            tls = {"enabled": True, "server_name": hy2["server_name"],
-                   "alpn": hy2.get("alpn", ["h3"])}
-            if hy2.get("insecure"):
-                tls["insecure"] = True
-            ob = {"type": "hysteria2", "tag": hy2["name"], "server": host,
-                  "server_port": hy2["port"], "password": hy2["password"], "tls": tls}
-            if hy2.get("up_mbps"):
-                ob["up_mbps"] = hy2["up_mbps"]
-            if hy2.get("down_mbps"):
-                ob["down_mbps"] = hy2["down_mbps"]
-            if hy2.get("port_hop"):
-                lo, hi = hy2["port_hop"].split("-", 1)
-                ob["server_ports"] = [f"{lo}:{hi}"]
-                ob["hop_interval"] = hy2.get("hop_interval") or "30s"
-            outbounds.append(ob)
-        if len(names) > 1:
-            probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
-                     if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
-            outbounds.insert(0, {"type": "urltest", "tag": "windrush-auto",
-                                 "outbounds": names,
-                                 "url": probe, "interval": "3m", "tolerance": 50})
-        doc = {"_comment": "WindRush one-time share (sing-box outbounds)", "outbounds": outbounds}
-        if srs_routing and names:
-            final = "windrush-auto" if len(names) > 1 else names[0]
-            doc["outbounds"] = outbounds + [{"type": "direct", "tag": "direct"}]
-            doc["dns"] = {
-                "servers": [
-                    {"type": "https", "tag": "remote-doh", "server": "dns.google",
-                     "detour": final},
-                    {"type": "local", "tag": "local"},
-                    {"type": "fakeip", "tag": "fakeip",
-                     "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"},
-                ],
-                "rules": [{"rule_set": ["geosite-cn"], "server": "local"},
-                          {"query_type": ["A", "AAAA"], "server": "fakeip"}],
-                "final": "remote-doh", "strategy": "prefer_ipv4",
-            }
-            doc["route"] = {
-                "rule_set": [
-                    {"type": "remote", "tag": "geosite-cn", "format": "binary",
-                     "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                     "download_detour": final, "update_interval": "1d"},
-                    {"type": "remote", "tag": "geoip-cn", "format": "binary",
-                     "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                     "download_detour": final, "update_interval": "1d"},
-                ],
-                "rules": [{"ip_is_private": True, "outbound": "direct"},
-                          {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"}],
-                "final": final, "auto_detect_interface": True,
-            }
-        return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode(), "application/json"
-    # clash / mihomo yaml
-    lines = ["# WindRush one-time share (Mihomo/Clash proxies)", "proxies:"]
-    for n in entries:
-        lines += [
-            f"  - name: {json.dumps(n['name'], ensure_ascii=False)}",
-            "    type: ss",
-            f"    server: {json.dumps(host)}",
-            f"    port: {n['port']}",
-            f"    cipher: {n.get('method', '2022-blake3-aes-128-gcm')}",
-            f"    password: {json.dumps(n['password'])}",
-            f"    udp: {'true' if udp else 'false'}",
-            "    tfo: true",
-            "    smux: { enabled: true, protocol: h2mux, max-connections: 4, min-streams: 1, padding: false, only-tcp: true }"
-            if client_mux else "    smux: { enabled: false }",
-        ]
-    if reality:
-        lines += [
-            f"  - name: {json.dumps(reality['name'], ensure_ascii=False)}",
-            "    type: vless",
-            f"    server: {json.dumps(host)}",
-            f"    port: {reality['port']}",
-            f"    uuid: {json.dumps(reality['uuid'])}",
-            "    network: tcp", "    tls: true", "    udp: true",
-            f"    flow: {reality.get('flow', 'xtls-rprx-vision')}",
-            f"    servername: {json.dumps(reality['server_name'])}",
-            f"    reality-opts: {{ public-key: {json.dumps(reality['public_key'])}, short-id: {json.dumps(reality['short_id'])} }}",
-            f"    client-fingerprint: {reality.get('fingerprint', 'chrome')}",
-        ]
-    if hy2:
-        lines += [
-            f"  - name: {json.dumps(hy2['name'], ensure_ascii=False)}",
-            "    type: hysteria2",
-            f"    server: {json.dumps(host)}",
-            f"    port: {hy2['port']}",
-            f"    password: {json.dumps(hy2['password'])}",
-            f"    sni: {json.dumps(hy2['server_name'])}",
-            f"    alpn: [{', '.join(hy2.get('alpn', ['h3']))}]",
-        ]
-        if hy2.get("insecure"):
-            lines.append("    skip-cert-verify: true")
-        if hy2.get("cert_sha256"):
-            lines.append(f"    fingerprint: {json.dumps(hy2['cert_sha256'])}")
-        if hy2.get("up_mbps"):
-            lines.append(f'    up: "{hy2["up_mbps"]} Mbps"')
-        if hy2.get("down_mbps"):
-            lines.append(f'    down: "{hy2["down_mbps"]} Mbps"')
-        if hy2.get("port_hop"):
-            lines.append(f'    ports: "{hy2["port_hop"]}"')
-            lines.append("    hop-interval: 30")
-    if len(names) > 1:
-        probe = (f"http://{fmt_host(host)}:{nodes['probe_port']}{nodes.get('probe_path') or '/generate_204'}"
-                 if nodes.get("probe_port") else "http://www.gstatic.com/generate_204")
-        names = ", ".join(json.dumps(n, ensure_ascii=False) for n in names)
-        lines += [
-            "proxy-groups:",
-            '  - name: "⚡ 风驰自动优选"',
-            "    type: url-test",
-            f"    url: {json.dumps(probe)}",
-            "    interval: 180",
-            "    tolerance: 40",
-            f"    proxies: [{names}]",
-        ]
-    return ("\n".join(lines) + "\n").encode(), "text/yaml; charset=utf-8"
+def _load_gen_clients(conf_dir):
+    """Load the single client renderer (gen_clients.py); never fall back to a copy.
+
+    Search: explicit env, installed lib next to conf, repo layout (server/lib),
+    lib/soliton next to the installed binary. Missing renderer = hard error,
+    so share can never silently diverge from gen_clients again.
+    """
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.environ.get("SOLITON_GEN_CLIENTS") or os.environ.get("WINDRUSH_GEN_CLIENTS")
+    if env_path and not os.path.isfile(env_path):
+        raise FileNotFoundError(f"SOLITON_GEN_CLIENTS/WINDRUSH_GEN_CLIENTS set but not a file: {env_path}")
+    candidates = [
+        env_path,
+        os.path.join(conf_dir, "lib", "gen_clients.py") if conf_dir else None,
+        os.path.join(here, "lib", "gen_clients.py"),
+        os.path.join(here, "..", "lib", "soliton", "gen_clients.py"),
+        "/etc/windrush/lib/gen_clients.py",
+        os.path.expanduser("~/.config/windrush/lib/gen_clients.py"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("soliton_gen_clients", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise FileNotFoundError(
+        "gen_clients.py not found (looked in conf/lib, server/lib, lib/soliton); "
+        "re-run install to deploy the renderer, share refuses a divergent copy")
+
+
+def render_share(nodes, fmt, conf_dir=None):
+    """Delegate to gen_clients.render_share (single source of truth)."""
+    return _load_gen_clients(conf_dir or conf_dir_default()).render_share(nodes, fmt)
 
 
 # --------------------------------------------------------------------------
@@ -1031,7 +888,11 @@ def cmd_share(args):
                                        or (_proto.get("hysteria2") or {}).get("enabled")):
         print("[ERR] nodes.json has no nodes to share", file=sys.stderr)
         return EXIT_UNHEALTHY
-    body, content_type = render_share(nodes, args.format)
+    try:
+        body, content_type = render_share(nodes, args.format, args.conf_dir)
+    except Exception as e:  # noqa: BLE001 - renderer missing/bad nodes: fail closed
+        print(f"[ERR] share render failed: {e}", file=sys.stderr)
+        return EXIT_UNHEALTHY
     token = secrets.token_urlsafe(32)  # 256-bit
     bind = "127.0.0.1" if args.local_only else args.bind
     state = {"uses": 0, "errors": 0, "done": threading.Event(), "exit": EXIT_OK}
@@ -1154,7 +1015,7 @@ def cmd_share(args):
 
 def main(argv=None):
     p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share / bench")
-    p.add_argument("--version", action="version", version="soliton 3.6.3")
+    p.add_argument("--version", action="version", version="soliton 3.6.4")
     sub = p.add_subparsers(dest="cmd")
 
     ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")

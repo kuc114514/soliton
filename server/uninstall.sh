@@ -50,6 +50,15 @@ if [ "$(id -u)" = "0" ]; then
   sysctl --system >/dev/null 2>&1 || true
   systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+# v3.6.4: restore original root qdisc recorded at install (best-effort)
+if [ "$(id -u)" = "0" ] && [ -f "$CONF_DIR/qdisc-orig.txt" ] && command -v tc >/dev/null 2>&1; then
+  read -r _qdev _qorig < "$CONF_DIR/qdisc-orig.txt" || true
+  if [ -n "${_qdev:-}" ] && [ -n "${_qorig:-}" ] && [ "$_qorig" != "unknown" ]; then
+    tc qdisc replace dev "$_qdev" root "$_qorig" 2>/dev/null \
+      && echo "qdisc restored: dev=$_qdev orig=$_qorig" \
+      || tc qdisc del dev "$_qdev" root 2>/dev/null || true
+  fi
+fi
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
 if [ "$PURGE" = "1" ]; then

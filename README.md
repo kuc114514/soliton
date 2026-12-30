@@ -5,12 +5,12 @@
 **白天谁都快，晚高峰不卡才算数。**
 *Any tunnel is fast at noon. Staying fast through peak-hour congestion is what counts.*
 
-**核心杀器 · Soliton Laminar（孤波层流）**：面向通用直连用户，专治晚高峰越用越卡、大流堵小流、长连接老化假活。大流与小流混挤一条连接是湍流，层流把它们分道：v3.6.3 鼠象分层：默认 safe 纯 SS 防负优化，象流（视频/下载/测速）直通不劫持；laminar3 实验仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组零撕裂）走预热复用池。宽槽位克隆经中转晚高峰实测负优化已废弃，宁可不加也不拖慢。实验层（影子观测 + α 闭环控窗原型）见 [shadow/](shadow/) 与 [soak/](soak/)，默认关闭，扎实再发、不跳版。
+**核心杀器 · Soliton Laminar（孤波层流）**：面向通用直连用户，专治晚高峰越用越卡、大流堵小流、长连接老化假活。大流与小流混挤一条连接是湍流，层流把它们分道：v3.6.4 鼠象分层（自 v3.6.3）：默认 safe 纯 SS 防负优化，象流（视频/下载/测速）直通不劫持；laminar3 实验仅精确交互白名单经「⚡ 鼠流实验」开关组（默认跟随主组零撕裂）走预热复用池。宽槽位克隆经中转晚高峰实测负优化已废弃，宁可不加也不拖慢。实验层（影子观测 + α 闭环控窗原型）见 [shadow/](shadow/) 与 [soak/](soak/)，默认关闭，扎实再发、不跳版。
 
-**全覆盖底座（v3.6.3 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
+**全覆盖底座（v3.6.4 现行）**：不换机场、不换落地、不动原节点。Linux 内核调优 + sing-box SS2022/h2mux 连接复用 + 真实 RTT 探针，覆盖直连加速 / 中转提速 / 住宅出口 / 软路由 / 纯内核调优，自动探测已有节点无损接入。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v3.6.3-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.6.4-brightgreen.svg)](CHANGELOG.md)
 [![OS: Linux](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Alpine%20%7C%20Arch-orange.svg)](#快速开始)
 [![Core: sing-box](https://img.shields.io/badge/Core-sing--box%20SS2022%20%2B%20Reality%20%2B%20Hy2-purple.svg)](#核心原理)
 [![Clients: All](https://img.shields.io/badge/Clients-FlClash%20%7C%20Surge%20%7C%20Shadowrocket%20%7C%20sing--box%20%7C%20%E6%9B%B4%E5%A4%9A-brightgreen.svg)](#2-客户端接入复制粘贴)
@@ -25,7 +25,9 @@
 
 ![架构](docs/assets/architecture.svg)
 
-> **v3.6.3 Soliton Laminar 鼠象分层版**：晚高峰实测证伪宽槽位克隆（140 vs 兜底 370 Mbps）与单池复用经中转（170 vs 210），改机制不放弃：默认 safe 纯 SS，safe 230 / laminar3 280 Mbps、视频不卡（单设备晚高峰抽样，非普适承诺）。`LAMINAR_MODE="laminar3"` 开鼠流实验，`QUIC_MODE="reject-media"` 治链式 UDP 黑洞。详见 [CHANGELOG](CHANGELOG.md)。
+> **v3.6.4 诚实与安全收口版**：本版不宣称新的晚高峰提速。fq 真下发到默认路由网卡并做实况校验（此前只写 sysctl、已存在网卡不生效）；新增只读体检 `scripts/doctor.sh` 与诚实统计 `scripts/peakbench.sh`（样本不足不报 p99、失败计入错误率、小波动判 INCONCLUSIVE；`--proxy-b` 配对交替 ABBA 实测裁决改动有没有用，工具本身零提速、未做真实手机 3 晚配对，见 [docs/peakbench-paired.md](docs/peakbench-paired.md)）；配置发布事务（锁/stage/双校验/intent/逐文件原子发布/中断恢复，边界见 [docs/r4.md](docs/r4.md)）；204 探针空闲轮询降频、可选并发限制默认关（回环实测限制模式更慢，不默认启用，见 [docs/probe204.md](docs/probe204.md)）；soak/shadow 观测采样升级（离线合成实验数字非公网加速）。P0 安全收口：`CLIENT_MUX` 默认 `auto`（relay 关、direct 开）、`REMOTE_MUX` 默认 `off`、鼠流池默认关且不生成、egress 无 remote 硬报错拒绝静默直连、relay 回环密码落 0600 secret 文件不进 config.env、特殊字符密码全链路往返。详见 [CHANGELOG](CHANGELOG.md)。
+>
+> **v3.6.3 Soliton Laminar 鼠象分层版**：单设备单晚高峰抽样观察（非配对测量、非普适承诺）：宽槽位克隆测速 140 Mbps，低于同晚兜底观察范围 210–370 Mbps，据此停用，下降幅度未定量；单池复用 170、safe 230、laminar3 280 Mbps 均在兜底同晚波动带内，未测出差异，不作优劣结论；视频单次观察未卡。默认 safe 纯 SS 防负优化，鼠流池默认关且不生成节点/分组/规则——实测结论就是关掉就好，开池未测出可裁决收益。`LAMINAR_MODE="laminar3"` 才开鼠流实验，`QUIC_MODE="reject-media"` 治链式 UDP 黑洞。建议用 `scripts/peakbench.sh` 在自己链路交替复测。详见 [CHANGELOG](CHANGELOG.md)。
 >
 > **v3.4.0 proxy-providers 订阅覆盖版**：节点全在 `proxy-providers`、靠分组 `use` 引用的订阅（多机场合并/Sub-Store 常见形态）此前覆写后前置池只剩 DIRECT、中转被静默绕过；现 🚀 节点选择 / 🔗 前置中转 / ⚡ 自动自动注入 `use` + 信息节点 `exclude-filter`，⚡ 自动有 provider 时绝不放 DIRECT。无 provider 的订阅行为与 v3.3.1 一致，仍只留两个可见组。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -35,8 +37,8 @@
 
 | 默认状态 | 内容 |
 |---|---|
-| **默认启用** | 内核调优、SS2022+h2mux 加速层（`padding: false` 两端显式）、Soliton Laminar 鼠象分层（默认 safe 纯 SS + only-tcp 鼠流池实验可选，不屏蔽 QUIC）、204 探针固定路径、前置 url-test 容差 40 |
-| **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口、`shadow/` 影子观测与 α 闭环原型、`continuity/` 活迁移原型 |
+| **默认启用** | 内核调优（含 fq 真下发网卡+实况校验）、SS2022 加速层（`padding: false` 两端显式；mux 默认 `auto`：relay 关、direct 开，链式 `REMOTE_MUX` 默认 off）、Soliton Laminar 鼠象分层（默认 safe 纯 SS、鼠流池默认关不生成，only-tcp 鼠流实验显式 opt-in，不屏蔽 QUIC）、204 探针固定路径、前置 url-test 容差 40、配置发布事务 |
+| **默认关闭（显式开关才开）** | SRS 分流、fakeip DNS、Hy2 brutal 标定、Hy2 端口跳跃、Reality/Hy2 实验出口、204 探针并发限制（`--bounded`）、窗口分档（`WR_WINDOW_TIER=1`）、`shadow/` 影子观测与 α 闭环原型、`continuity/` 活迁移原型 |
 
 ## 适用场景
 
@@ -154,7 +156,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--remote-target` | — | 远程落地 URI（可重复）：`ss2022://method:pass@host:port#tag` / `socks5://[user:pass@]host:port#tag`，IPv6 用 `[addr]:port` |
 | `--remote-targets-file` | — | 每行一个远程 URI（`#` 注释）；**推荐**：密码不进进程列表 |
 | `--outbound-strategy` | `urltest` | 多落地策略：`urltest` 自动测速+故障切换 / `selector` 固定首选 |
-| `--remote-mux` | `on` | 到 ss2022 远端的 h2mux 复用（socks5 忽略） |
+| `--remote-mux` | `off` | 到 ss2022 远端的 h2mux 复用（v3.6.4 起默认关防链式队头阻塞；`on` 显式开，socks5 忽略，链式出站永不写 `max_streams`） |
 | `--urltest-url` | gstatic 204 | 多落地测速 URL |
 | `--keep-local-direct` | — | 首入口保留本机直连，其余入口链到远程落地 |
 | `--protocols` / `WINDRUSH_PROTOCOLS` | `ss2022` | 协议组合：`ss2022,reality,hy2` 任意组合，同机共存 |
@@ -164,7 +166,7 @@ bash server/install.sh --mode relay --dry-run     # 只预览生成配置，不�
 | `--hy2-up-mbps` / `--hy2-down-mbps` | 不设=BBR 自动 | Hy2 brutal 带宽标定（**客户端视角**上/下行 Mbps）；填真实带宽 **80–90%**，填虚高反降速 |
 | `--hy2-port-hop` | 关 | Hy2 UDP 端口跳跃段如 `20000-30000`；服务端 root+iptables/nft 时自动加 REDIRECT 并给回滚命令，无权限诚实提示跳过 |
 | `--srs-routing` | `off` | `on`：sing-box 客户端加 geosite-cn/geoip-cn SRS 分流 + fakeip/DoH DNS；mihomo 给 GEOSITE/GEOIP 片段 |
-| `--client-mux` | `on` | `off`：关客户端 smux/h2mux（高丢包防队头阻塞，建议配 `--remote-mux off`） |
+| `--client-mux` | `auto` | `auto`：relay 关、direct 开（v3.6.4 起）；`on` 强制开、`off` 全关（高丢包防队头阻塞） |
 
 </details>
 
@@ -252,7 +254,7 @@ sudo bash server/install.sh --mode direct --protocols ss2022,reality,hy2 \
 - **brutal 带宽标定**：`--hy2-up-mbps/--hy2-down-mbps` 是**客户端视角**的真实上/下行（服务端入站自动互换写入）。brutal 按标定值恒定发包、不看丢包退让：**填真实带宽的 80–90%**，填虚高会过量发包、队列溢出，**反而降速甚至断流**；拿不准就宁可填低或不填（不填走 BBR 自动）。带宽随网络变化（换 Wi-Fi/流量）时标定会失准，这是 brutal 的固有取舍。
 - **端口跳跃**：`--hy2-port-hop 20000-30000` 让客户端在段内轮换 UDP 端口（抗单端口 QoS/封堵）。客户端 mihomo `ports`、sing-box `server_ports`、URI `host:443,20000-30000` 自动写入；服务端生成 `hy2-port-hop.sh`（iptables 优先、nft 兜底，`apply|rollback`），安装时 root 且有 iptables/nft 就自动 apply 并打印回滚命令，无权限/无工具则**明说跳过**并给手动命令（绝不假装生效）。注意：安全组要放行**整个 UDP 段**；规则**不跨重启持久化**，重启后重跑 `sudo bash /etc/windrush/hy2-port-hop.sh apply`；卸载时自动 rollback。跳跃段与 SS2022 UDP 端口段重叠会被拒绝（REDIRECT 会偷走 SS2022 的 UDP 流量）。
 - **SRS 分流 + DNS 冷启动**（`--srs-routing on`，默认关）：sing-box 客户端生成 `route.rule_set`（geosite-cn/geoip-cn 远程 SRS，国内直连、其余走 Soliton 优选组）+ `dns` 段（fakeip 秒回 + 远程 DoH 占位 `dns.google`，可改成你自己的解析器；国内域名走本地 DNS）。国内流量不再绕道 VPS、DNS 不再冷启动等解析。需 sing-box ≥ 1.12 的 dns 格式；规则集经代理下载（`download_detour`），首次启动需能连上代理。mihomo 文件内附 GEOSITE/GEOIP 规则片段（注释形式，取消注释合并进主配置，需备 geodata），不直接覆盖你现有 rules。FlClash/Verge 覆写脚本不注入分流（保持只管节点）。
-- **高丢包关 mux**：mux 复用一条 TCP 承载所有流，丢一个包整条连接队头阻塞。高丢包线路 `--client-mux off`（客户端 smux/multiplex 关闭）+ `--remote-mux off`（链式段同样关），每请求独立连接、互不拖累；低丢包线路保持开，握手复用收益更大。
+- **高丢包关 mux**：mux 复用一条 TCP 承载所有流，丢一个包整条连接队头阻塞。v3.6.4 起默认已收口：`--client-mux auto`（relay 关、direct 开）+ `--remote-mux off`；高丢包线路再加 `--client-mux off` 全关，每请求独立连接、互不拖累；低丢包直连线路可 `--client-mux on` 强制开，握手复用收益更大。
 
 ## 自测是否真提速（v3.1 bench）
 
@@ -264,7 +266,16 @@ windrush bench --compare before.json   # 部署后：冷/热 TTFB、DNS/TCP/TLS 
 windrush bench --runs 10 --json        # 机器可读
 ```
 
-改善 ≥5% 才判有效提速；<5% 诚实提示无显著变化；变慢提示叠加负优化、建议保持原链路或回退。建议引擎只给命令建议（DNS 慢/高丢包关 mux/复用收益大保活），不自动改配置。单次对比仅代表当前时段。
+v3.6.4 新增：`bash scripts/doctor.sh`（纯只读实况体检：配置 vs 网卡/内核实况、fq 漂移，`--json`）与 `bash scripts/peakbench.sh`（晚高峰标准测量：样本不足不报 p99、失败计入错误率、小波动判 INCONCLUSIVE 不伪门禁）。改善 ≥5% 才判有效提速；<5% 诚实提示无显著变化；变慢提示叠加负优化、建议保持原链路或回退。建议引擎只给命令建议（DNS 慢/高丢包关 mux/复用收益大保活），不自动改配置。单次对比仅代表当前时段。
+
+判断某个改动（如开/关 mux、鼠流池）到底有没有用，用配对交替模式，别拿两个时段的单臂数字硬比：
+
+```bash
+bash scripts/peakbench.sh --proxy socks5h://127.0.0.1:18080 \
+  --proxy-b socks5h://127.0.0.1:18081 --save night1.json
+```
+
+默认 10 轮 ABBA 交替（每块 10 次、块间隔 2 秒、每臂预热 1 次），penalized p50 配对差值裁决：中位改善 ≥10%、≥80% 轮同向、AB/BA 无次序冲突、汇总 p95 不恶化 >5% 才记 `CANDIDATE_IMPROVED`，其余诚实判 `INCONCLUSIVE`/`FAIL`。该工具不改配置、不宣称提速；**真实手机 3 晚高峰配对实测尚未完成**，三晚全过才记候选收益。双入口搭建（Termux / USB 网络共享 + 双入站 sing-box）、单变量约束与完整协议见 [docs/peakbench-paired.md](docs/peakbench-paired.md)。
 
 ![bench 对比演示](docs/assets/bench-compare.svg)
 
@@ -295,8 +306,10 @@ sudo bash server/uninstall.sh   # 一键卸载：停服务、删调优、恢复 
 - [x] **v3.4.0** proxy-providers 订阅覆盖：use 注入两分组+⚡自动、信息节点 exclude-filter、无内联节点时 ⚡自动 不放 DIRECT
 - [x] **v3.5.0** 隧道保温（v3.6.0 已砍：保活锁死劣化连接）
 - [x] **v3.6.0** 核心审计整治：砍保温组、retries2 快速失败、initcwnd 回调（客户端三项参数已于 v3.6.2 纠偏）
+- [x] **v3.6.1** 改名 Soliton 孤波（仓库迁移、旧变量/目录/CLI 兼容保留）
 - [x] **v3.6.2** Soliton Laminar（孤波层流）命名落地，实验层 shadow/soak/continuity 入库默认关闭
 - [x] **v3.6.3** Laminar 鼠象分层：晚高峰实测证伪宽槽位，默认 safe 纯 SS + 鼠流实验开关组 + QUIC 开关
+- [x] **v3.6.4** 诚实与安全收口：fq 真下发+doctor/peakbench（含配对 ABBA 实测）、配置事务、探针降频、mux 默认 auto/off、egress fail-closed、特殊字符密码（不宣称新提速）
 - [ ] **v3.7.0 门槛**：真实设备排队窗口数据 + 晚高峰公网长测过关后，α 闭环才评估合入默认链路
 - **性能天花板**（agy 2026-12-27 评估）：直连出口已撞物理 RTT 天花板，调参只能再抠 <8%；住宅出口与晚高峰 P95 仍有真实空间。真实提速项与玄学清单见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **明确不做**（agy 提速评估定版）：Trojan/TUIC——与 Reality/Hy2 功能重叠、强依赖域名+可信 TLS，协议层已近天花板，加协议不提速；ACME 证书自动化——只服务于 Trojan/TUIC 的域名生态，Hy2 自签+pin 已够用；多用户——是管理功能不是提速项，单用户自建定位不变。后续只接受能实测提速的改动
