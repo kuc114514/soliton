@@ -1,6 +1,6 @@
 # 接入向导（傻瓜式，复制粘贴就能用）
 
-> 适用于 Soliton 孤波 v3.6.4（诚实与安全收口：fq 真下发、配置事务、mux 默认 auto/off、egress fail-closed；Soliton Laminar 鼠象分层默认 safe 防负优化）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
+> 适用于 Soliton 孤波 v3.6.5（沿用 v3.6.4 的诚实与安全收口：fq 真下发、配置事务、mux 默认 auto/off、egress fail-closed；Soliton Laminar 鼠象分层默认 safe 防负优化）：直连优先全覆盖 + 两分组通用多机场脚本（含 proxy-providers 型订阅）（🚀 节点选择 + 🔗 前置中转）+ 全客户端一次生成 + 远程链式多落地 + SS2022/Reality/Hysteria2 多协议 + `windrush` 体检/bench/扫码 CLI。
 
 ## 你需要什么
 
