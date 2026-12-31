@@ -123,7 +123,18 @@ check "socks target port" grep_q '"server_port": 1081' "$O/sing-box.json"
 echo "== probe204 =="
 python3 server/probe204.py --port 18099 --path /p/test1234 &
 PROBE_PID=$!
-sleep 1
+# Wait for a listening service, not a machine-dependent startup delay.
+# The status assertions below remain independent of this readiness check.
+wait_http() {
+  local url="$1" pid="$2" i
+  for i in $(seq 1 40); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    curl --max-time 1 -s -o /dev/null "$url" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+wait_http http://127.0.0.1:18099/p/test1234 "$PROBE_PID" || bad 'probe startup'
 code_ok="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/p/test1234 || echo 000)"
 code_bad="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/generate_204 || echo 000)"
 kill "$PROBE_PID" 2>/dev/null || true
@@ -320,7 +331,10 @@ for port in (int(sys.argv[1]), int(sys.argv[1]) + 2):
 time.sleep(120)
 " "$P" & LISTEN_PID=$!
 python3 server/probe204.py --port $((P + 1)) --path /p/test1234 & PROBE2_PID=$!
-bash -c 'exec -a sing-box sleep 120' & FAKE_PID=$!
+# Alpine's multicall sleep rejects a custom argv[0]. Use a real Python
+# process with the same mock argv[0] and the same bounded lifetime.
+bash -c 'exec -a sing-box python3 -c "import time; time.sleep(120)"' & FAKE_PID=$!
+wait_http "http://127.0.0.1:$((P + 1))/p/test1234" "$PROBE2_PID" || bad 'status probe startup'
 sleep 1
 STATUS_ENV=(PATH="$TMP/fakebin:$PATH" WR_MOCK_VIRT=kvm WR_MOCK_INIT=systemd
             WR_MOCK_IS_ROOT=1 WR_MOCK_TCP_CC=bbr WR_MOCK_QDISC=fq)
@@ -671,7 +685,7 @@ t.bind(('127.0.0.1', q)); t.listen(5)
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', q + 1))
 time.sleep(60)
 " "$Q" & QLISTEN_PID=$!
-bash -c 'exec -a sing-box sleep 60' & QFAKE_PID=$!
+bash -c 'exec -a sing-box python3 -c "import time; time.sleep(60)"' & QFAKE_PID=$!
 sleep 1
 env "${STATUS_ENV[@]}" ./server/windrush status --conf-dir "$QCONF" --json > "$TMP/qstatus.json" 2>&1
 rc=$?
@@ -857,7 +871,7 @@ start_share_q --format uri
 curl -s "$SHARE_URL" > "$TMP/vshare2.body"
 wait_exit "$SHARE_PID"
 check "share uri carries port hop" grep_q ":$((Q + 1)),20000-30000/" "$TMP/vshare2.body"
-check "soliton --version is 3.6.4" bash -c "./server/windrush --version | grep -q '3.6.4'"
+check "soliton --version is 3.6.5" bash -c "./server/windrush --version | grep -Fxq 'soliton 3.6.5'"
 
 # ================= v3.0.0: detector / planner / zero-leak / modes =================
 echo "== v3.0 detector, zero-leakage & planner =="
@@ -1197,7 +1211,7 @@ check "README embeds wizard svg" grep_q "docs/assets/wizard-demo.svg" README.md
 check "README roadmap v3.1" grep_q "v3.1.0" README.md
 check "v3.3 two-group template" grep_q "🚀 节点选择" client/flclash-override.js
 check "v3.3 front auto hidden" grep_q "hidden: true" client/flclash-override.js
-check "VERSION is 3.6.4" bash -c "[ \"\$(cat VERSION)\" = 3.6.4 ]"
+check "VERSION is 3.6.5" bash -c "[ \"\$(cat VERSION)\" = 3.6.5 ]"
 echo "== v3.3.1 nested groups / pool / mihomo dedupe =="
 check "nested resolve in templates+gen" bash -c "grep -q resolveTarget client/flclash-override.js && grep -q resolveTarget client/clash-verge-override.js && grep -q resolveTarget server/lib/gen_clients.py"
 check "asia pool keeps single HK" grep_q "asiaNear" client/flclash-override.js
@@ -1341,7 +1355,34 @@ except SystemExit: pass
 print('ok')
 PY"
 check "peakbench p99 null n<100 + meta" bash -c "python3 -m http.server 18198 --bind 127.0.0.1 >/dev/null 2>&1 & pid=\$!; sleep 1; bash scripts/peakbench.sh --url http://127.0.0.1:18198/ --runs 3 --json > '$TMP/pb.json'; kill \$pid 2>/dev/null; python3 -c \"import json;d=json.load(open('$TMP/pb.json'));assert d['ttfb_ms']['p99'] is None and d['n_ok']==3 and d['meta']['schema_version']=='1' and 'latency_penalized_ms' in d\""
-check "peakbench noise inconclusive not fail" bash -c "python3 -m http.server 18199 --bind 127.0.0.1 >/dev/null 2>&1 & pid=\$!; sleep 1; bash scripts/peakbench.sh --url http://127.0.0.1:18199/ --runs 3 --save '$TMP/pb-base.json' >/dev/null; python3 -c \"import json;d=json.load(open('$TMP/pb-base.json'));d['ttfb_ms']['p95']=d['ttfb_ms']['p95']/1.12;json.dump(d,open('$TMP/pb-base2.json','w'))\"; out=\$(bash scripts/peakbench.sh --url http://127.0.0.1:18199/ --runs 3 --baseline '$TMP/pb-base2.json'); rc=\$?; kill \$pid 2>/dev/null; [ \$rc = 0 ]"
+# Live loopback collection above is independent of the classification threshold.
+# Two separately timed three-sample runs do NOT impose a fixed 12% increase.
+# Drive the real single-arm CLI through its existing CURL_BIN fixture hook.
+cat > "$TMP/noise-curl" <<'NOISE'
+#!/bin/sh
+printf '%s 204' "$FIXED_TTFB"
+NOISE
+chmod +x "$TMP/noise-curl"
+noise_gate() {
+  local rc=0
+  local CURL_BIN="$TMP/noise-curl" FIXED_TTFB=0.100
+  export CURL_BIN FIXED_TTFB
+  local -a args=(--url http://127.0.0.1:18199/ --runs 3 --json)
+  bash scripts/peakbench.sh "${args[@]}" --save "$TMP/noise-base.json" >/dev/null || return 1
+  FIXED_TTFB=0.112 bash scripts/peakbench.sh "${args[@]}" --baseline "$TMP/noise-base.json" > "$TMP/noise.json" || return 1
+  FIXED_TTFB=0.151 bash scripts/peakbench.sh "${args[@]}" --baseline "$TMP/noise-base.json" > "$TMP/severe.json" || rc=$?
+  [ "$rc" -eq 3 ] || return 1
+  python3 - "$TMP/noise.json" "$TMP/severe.json" <<'NOISE_CHECK'
+import json, sys
+with open(sys.argv[1]) as f: a = json.load(f)
+with open(sys.argv[2]) as f: b = json.load(f)
+assert a['n_ok'] == b['n_ok'] == 3
+assert a['ttfb_ms']['p95'] == 112 and b['ttfb_ms']['p95'] == 151
+assert a['verdict'] == 'INCONCLUSIVE' and a['gate']['inconclusive'] == ['p95_rise_within_noise']
+assert b['verdict'] == 'FAIL' and b['gate']['failures'] == ['p95_severe_collapse>+50%']
+NOISE_CHECK
+}
+check "peakbench noise inconclusive not fail; severe rise still fails" noise_gate
 check "README no cherry-pick claim" bash -c "! grep -q '140 vs 兜底 370' README.md && grep -q '未测出差异' README.md"
 
 

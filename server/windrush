@@ -22,6 +22,7 @@ import argparse
 import base64
 import concurrent.futures
 import hmac
+import math
 import http.client
 import json
 import os
@@ -683,82 +684,125 @@ def _stats(samples):
             "min": round(min(ok), 1)}
 
 
-def _bench_once(url, timeout, conn=None):
-    """One HTTP(S) GET. Returns (ttfb_ms, dns_ms, tcp_ms, tls_ms, conn)."""
+BENCH_TIMING = 'http-first-byte-v1'
+
+
+class _FirstByteResponse(http.client.HTTPResponse):
+    def begin(self):
+        # Peek on the same buffered reader http.client will use for parsing.
+        # This includes an informational response, if it is the first reply.
+        if self.headers is None:
+            if not self.fp.peek(1):
+                raise http.client.RemoteDisconnected('no response bytes')
+            self.first_byte_at = time.monotonic()
+        super().begin()
+
+
+def _bench_once(url, timeout, conn=None, context=None):
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
+    tls = parts.scheme == 'https'
+    port = parts.port or (443 if tls else 80)
+    path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
     dns_ms = tcp_ms = tls_ms = None
     t0 = time.monotonic()
     if conn is None:
-        td = time.monotonic()
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        dns_ms = (time.monotonic() - td) * 1000
-        family, socktype, proto, _, sockaddr = infos[0]
-        raw = socket.socket(family, socktype, proto)
-        raw.settimeout(timeout)
         tt = time.monotonic()
-        raw.connect(sockaddr)
-        tcp_ms = (time.monotonic() - tt) * 1000
-        if parts.scheme == "https":
-            import ssl as _ssl
-            ts = time.monotonic()
-            raw = _ssl.create_default_context().wrap_socket(raw, server_hostname=host)
-            tls_ms = (time.monotonic() - ts) * 1000
-        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        conn = cls(host, port, timeout=timeout)
-        conn.sock = raw
-    conn.request("GET", path, headers={"User-Agent": "windrush-bench",
-                                       "Connection": "keep-alive"})
-    resp = conn.getresponse()
-    resp.read()
-    ttfb = (time.monotonic() - t0) * 1000
-    return ttfb, dns_ms, tcp_ms, tls_ms, conn
+        dns_ms = (tt - t0) * 1000
+        # Share the TCP timeout across addresses; don't assume the first
+        # resolved address family works on every network.
+        raw = None
+        for family, kind, proto, _, addr in infos:
+            left = timeout - (time.monotonic() - tt)
+            if left <= 0:
+                break
+            try:
+                raw = socket.socket(family, kind, proto)
+                raw.settimeout(left)
+                raw.connect(addr)
+                raw.settimeout(timeout)
+                break
+            except OSError:
+                if raw is not None:
+                    raw.close()
+                raw = None
+        if raw is None:
+            raise OSError('no reachable address')
+        try:
+            tcp_ms = (time.monotonic() - tt) * 1000
+            if tls:
+                import ssl
+                context = context or ssl.create_default_context()
+                conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+                ts = time.monotonic()
+                raw = context.wrap_socket(raw, server_hostname=host)
+                tls_ms = (time.monotonic() - ts) * 1000
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.sock = raw
+            conn.auto_open = False  # never silently reconnect a warm request
+            conn.response_class = _FirstByteResponse
+        except BaseException:
+            raw.close()
+            raise
+    try:
+        conn.request('GET', path, headers={'User-Agent': 'windrush-bench',
+                                           'Connection': 'keep-alive'})
+        with conn.getresponse() as resp:
+            if not 200 <= resp.status < 300:
+                raise ValueError('expected HTTP 2xx')
+            ttfb = (resp.first_byte_at - t0) * 1000
+            # Drain for reuse, but never include the payload in first-byte time.
+            while resp.read(65536):
+                pass
+            if resp.length not in (0, None):
+                raise http.client.IncompleteRead(b'', resp.length)
+            total_ms = (time.monotonic() - t0) * 1000
+        return ttfb, dns_ms, tcp_ms, tls_ms, conn, total_ms
+    except BaseException:
+        conn.close()
+        raise
 
 
 def bench_target(url, runs, timeout):
     cold, warm, dns, tcp, tls = [], [], [], [], []
-    errors = 0
-    conn = None
-    for i in range(runs):
+    cold_total, warm_total = [], []
+    cold_errors = warm_errors = not_reusable = 0
+    context = None
+    for _ in range(runs):
         try:
-            ttfb, d, t, s, conn = _bench_once(url, timeout, conn=None)
+            if context is None and urllib.parse.urlsplit(url).scheme == 'https':
+                import ssl
+                context = ssl.create_default_context()
+            ttfb, d, t, s, conn, total = _bench_once(url, timeout, context=context)
             cold.append(ttfb)
-            if d is not None:
-                dns.append(d)
-            if t is not None:
-                tcp.append(t)
+            cold_total.append(total)
+            dns.append(d)
+            tcp.append(t)
             if s is not None:
                 tls.append(s)
-        except Exception:  # noqa: BLE001
-            errors += 1
-            conn = None
+        except Exception:
+            cold_errors += 1
             continue
-        # warm: reuse the same connection immediately
         try:
-            ttfb, _, _, _, conn = _bench_once(url, timeout, conn=conn)
+            if conn.sock is None:
+                not_reusable += 1
+                continue
+            ttfb, _, _, _, _, total = _bench_once(url, timeout, conn=conn)
             warm.append(ttfb)
-        except Exception:  # noqa: BLE001
-            errors += 1
+            warm_total.append(total)
+        except Exception:
+            warm_errors += 1
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                conn = None
+            conn.close()
     return {
-        "url": url,
-        "cold_ttfb_ms": _stats(cold),
-        "warm_ttfb_ms": _stats(warm),
-        "dns_ms": _stats(dns),
-        "tcp_ms": _stats(tcp),
-        "tls_ms": _stats(tls),
-        "errors": errors,
-        "runs": runs,
+        'url': url, 'runs': runs,
+        'cold_ttfb_ms': _stats(cold), 'warm_ttfb_ms': _stats(warm),
+        'cold_total_ms': _stats(cold_total), 'warm_total_ms': _stats(warm_total),
+        'dns_ms': _stats(dns), 'tcp_ms': _stats(tcp), 'tls_ms': _stats(tls),
+        'errors': cold_errors + warm_errors, 'cold_errors': cold_errors,
+        'warm_errors': warm_errors, 'warm_skipped_closed': not_reusable,
     }
 
 
@@ -771,12 +815,12 @@ def bench_advice(report):
             advice.append(f"DNS 解析 p50={dns}ms 偏慢：启用本地 DNS 缓存或换就近 DoH 上游")
         cold = (t.get("cold_ttfb_ms") or {}).get("p50")
         warm = (t.get("warm_ttfb_ms") or {}).get("p50")
-        if cold and warm and warm < cold * 0.6:
-            advice.append("热连接明显快于冷连接：连接复用收益大，保持 mux/保活开启，"
-                          "内核 tcp_slow_start_after_idle=0")
-        if t.get("errors", 0) >= max(2, t.get("runs", 5) // 2):
-            advice.append(f"{t.get('url')} 多次失败：链路丢包/阻断嫌疑，高丢包考虑关 mux "
-                          "(--client-mux off) 或换 Hysteria2(UDP)")
+        if t.get('warm_skipped_closed'):
+            advice.append('对端关闭连接，跳过相应热测；不把重新建连算作复用')
+        if cold and warm and not t.get('errors') and not t.get('warm_skipped_closed') and warm < cold * 0.6:
+            advice.append('同一 HTTP 连接的热请求较快；是否启用 mux 仍需同线路配对验证')
+        if t.get('errors', 0) >= max(2, t.get('runs', 5) // 2):
+            advice.append('多次测量失败：请检查目标的 HTTP 状态码、证书、正文完整性和网络')
     loss = report.get("udp_loss_pct")
     if loss is not None and loss > 2:
         advice.append(f"UDP 丢包 {loss}% > 2%：建议 Hysteria2 并关闭 TCP mux 防队头阻塞")
@@ -787,17 +831,27 @@ def bench_compare(before, after):
     """Compare two bench reports; honest verdict incl. negative optimization."""
     rows = []
     verdict = "insufficient_data"
-    for bt in before.get("targets", []):
+    if (not isinstance(before, dict) or before.get('kind') != 'windrush-bench'
+            or before.get('timing') != BENCH_TIMING or after.get('timing') != BENCH_TIMING):
+        return {'rows': [], 'verdict': verdict, 'reason': 'timing_mismatch'}
+    targets = before.get('targets')
+    if not isinstance(targets, list):
+        return {'rows': [], 'verdict': verdict, 'reason': 'invalid_baseline'}
+    for bt in targets:
+        if not isinstance(bt, dict) or not isinstance(bt.get('cold_ttfb_ms'), dict):
+            continue
         at = next((x for x in after.get("targets", []) if x.get("url") == bt.get("url")), None)
         if not at:
             continue
         b = (bt.get("cold_ttfb_ms") or {}).get("p50")
         a = (at.get("cold_ttfb_ms") or {}).get("p50")
-        if b and a:
+        if (type(b) in (float, int) and 0 < b < 1e15 and a is not None
+                and not bt.get('cold_errors') and not at.get('cold_errors')):
             delta_pct = round((b - a) / b * 100, 1)
             rows.append({"url": bt["url"], "before_p50_ms": b,
                          "after_p50_ms": a, "improvement_pct": delta_pct})
-    if rows:
+    if (rows and len(rows) == len(targets) == len(after.get('targets', []))
+            and len({r['url'] for r in rows}) == len(rows)):
         avg = sum(r["improvement_pct"] for r in rows) / len(rows)
         if avg >= 5:
             verdict = "faster"
@@ -812,10 +866,23 @@ def cmd_bench(args):
     if args.runs < 1 or args.runs > 50:
         print("[ERR] --runs must be 1..50", file=sys.stderr)
         return EXIT_USAGE
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print('[ERR] --timeout must be positive and finite', file=sys.stderr)
+        return EXIT_USAGE
     targets = args.target or list(BENCH_DEFAULT_TARGETS)
+    for url in targets:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.port == 0
+                    or parts.username is not None or any(ord(c) < 33 for c in url)):
+                raise ValueError
+        except ValueError:
+            print('[ERR] --target requires HTTP(S) URL without userinfo or spaces', file=sys.stderr)
+            return EXIT_USAGE
     report = {
         "schema_version": "3.1",
         "kind": "windrush-bench",
+        "timing": BENCH_TIMING,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "runs": args.runs,
         "targets": [bench_target(u, args.runs, args.timeout) for u in targets],
@@ -840,6 +907,8 @@ def cmd_bench(args):
         for t in report["targets"]:
             c, w = t["cold_ttfb_ms"], t["warm_ttfb_ms"]
             print(f"  {t['url']}")
+            print(f"    完整响应 p50 冷={t['cold_total_ms']['p50']} 热={t['warm_total_ms']['p50']} ms | "
+                  f"真复用 {w['n']}/{t['runs']} | 对端关闭跳过 {t['warm_skipped_closed']}")
             print(f"    冷 TTFB p50={c['p50']} p95={c['p95']} | 热 TTFB p50={w['p50']} "
                   f"p95={w['p95']} | DNS p50={t['dns_ms']['p50']} TCP p50={t['tcp_ms']['p50']} "
                   f"TLS p50={t['tls_ms']['p50']} | 失败 {t['errors']}")
@@ -849,9 +918,11 @@ def cmd_bench(args):
             for r in comparison["rows"]:
                 print(f"  对比 {r['url']}: {r['before_p50_ms']}ms -> {r['after_p50_ms']}ms "
                       f"({r['improvement_pct']:+}%)")
+            if comparison.get('reason') == 'timing_mismatch':
+                print('  旧报告计时口径不同，请用当前版本重新 --save')
             v = comparison["verdict"]
             if v == "faster":
-                print("  结论: 检测到有效提速（冷 TTFB p50 改善 ≥5%）")
+                print("  结论: 冷 TTFB p50 平均变化 ≥5%（仅本次样本，不等于公网提速）")
             elif v == "slower_negative_optimization":
                 print("  结论: 未检测到有效提速，存在叠加负优化，建议保持原链路或回退")
             elif v == "no_significant_change":
@@ -1015,7 +1086,7 @@ def cmd_share(args):
 
 def main(argv=None):
     p = Parser(prog="windrush", description="风驰 WindRush CLI: status / check / share / bench")
-    p.add_argument("--version", action="version", version="soliton 3.6.4")
+    p.add_argument("--version", action="version", version="soliton 3.6.5")
     sub = p.add_subparsers(dest="cmd")
 
     ps = sub.add_parser("status", help="eight-item health check (never prints passwords)")

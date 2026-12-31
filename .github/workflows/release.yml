@@ -21,6 +21,7 @@ jobs:
           python3 tests/test-isolated-v364.py
           python3 tests/test_config_tx.py
           python3 tests/test_probe204.py
+          python3 tests/test_bench.py
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
